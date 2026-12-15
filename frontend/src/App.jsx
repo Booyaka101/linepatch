@@ -19,6 +19,21 @@ const NONVERBAL_PLURAL = {
   sigh: 'sighs',
 };
 
+function isArchivePath(value) {
+  return /\.zip$/i.test((value || '').trim());
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function parseJsonResponse(res, fallbackMsg) {
   const text = await res.text();
   let data = null;
@@ -47,6 +62,8 @@ export default function App() {
   const autoLoadTriggeredRef = useRef(false);
   const prevProjectIdRef = useRef(null);
   const keyHandlerRef = useRef(null);
+  const spectrogramCacheRef = useRef(new Map());
+  const prevSpecScopeRef = useRef('');
 
   const [health, setHealth] = useState(null);
   const [project, setProject] = useState(null);
@@ -84,6 +101,10 @@ export default function App() {
   const [spacebarABMode, setSpacebarABMode] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [viewStartSec, setViewStartSec] = useState(0);
+  const [waveViewMode, setWaveViewMode] = useState('wave');
+  const [spectrogram, setSpectrogram] = useState(null);
+  const [spectrogramLoading, setSpectrogramLoading] = useState(false);
+  const [respliceVersions, setRespliceVersions] = useState({});
 
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState(null);
@@ -173,6 +194,10 @@ export default function App() {
     if (isNewProject) {
       setZoom(1);
       setViewStartSec(0);
+      spectrogramCacheRef.current.clear();
+      prevSpecScopeRef.current = '';
+      setSpectrogram(null);
+      setRespliceVersions({});
     }
 
     setSelection((prev) => {
@@ -207,53 +232,110 @@ export default function App() {
     }
   }, [preloadCandidateTakes, syncMetricsFromCandidate]);
 
-  const handleLoadPath = useCallback(async (path, wm = 'small', wx = false) => {
-    autoLoadTriggeredRef.current = true;
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(`Loading & transcribing ${path}...`);
-    try {
-      const res = await fetch('/api/load', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path, whisper_model: wm, use_whisperx: wx }),
-      });
-      const data = await parseJsonResponse(res, 'Load failed');
-      setWhisperModel(wm);
-      setUseWhisperX(Boolean(wx));
-      await applyProjectPayload(data);
-      setLoadOpen(false);
-      setStatusMsg(`Loaded ${data.media_info.filename} (${data.media_info.sample_rate} Hz, ${data.media_info.channels}ch)`);
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }, [applyProjectPayload]);
+  const runSessionLoad = useCallback(
+    async (loadingMessage, requestFn, fallbackError, { successLabel = 'Loaded', onSuccess } = {}) => {
+      autoLoadTriggeredRef.current = true;
+      setBusy(true);
+      setErrorMsg(null);
+      setStatusMsg(loadingMessage);
+      try {
+        const res = await requestFn();
+        const data = await parseJsonResponse(res, fallbackError);
+        onSuccess?.(data);
+        await applyProjectPayload(data);
+        setLoadOpen(false);
+        const patchCount = data.history?.length || 0;
+        const patchSuffix = patchCount > 0 ? ` · ${patchCount} ${patchCount === 1 ? 'patch' : 'patches'}` : '';
+        setStatusMsg(
+          `${successLabel} ${data.media_info.filename} (${data.media_info.sample_rate} Hz, ${data.media_info.channels}ch${patchSuffix})`,
+        );
+      } catch (err) {
+        setErrorMsg(err.message);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyProjectPayload],
+  );
 
-  const handleUploadFile = async (file, wm, wx) => {
-    autoLoadTriggeredRef.current = true;
-    setBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(`Uploading & transcribing ${file.name}...`);
-    try {
+  const handleOpenProjectPath = useCallback(
+    (path) =>
+      runSessionLoad(
+        `Opening saved session ${path}...`,
+        () =>
+          fetch('/api/project/open', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path }),
+          }),
+        'Open session failed',
+        { successLabel: 'Opened session' },
+      ),
+    [runSessionLoad],
+  );
+
+  const handleOpenProjectUpload = useCallback(
+    (file) => {
+      const form = new FormData();
+      form.append('file', file);
+      return runSessionLoad(
+        `Uploading saved session ${file.name}...`,
+        () => fetch('/api/project/open-upload', { method: 'POST', body: form }),
+        'Open session upload failed',
+        { successLabel: 'Opened session' },
+      );
+    },
+    [runSessionLoad],
+  );
+
+  const handleLoadPath = useCallback(
+    (path, wm = 'small', wx = false) => {
+      if (isArchivePath(path)) {
+        return handleOpenProjectPath(path);
+      }
+      return runSessionLoad(
+        `Loading & transcribing ${path}...`,
+        () =>
+          fetch('/api/load', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path, whisper_model: wm, use_whisperx: wx }),
+          }),
+        'Load failed',
+        {
+          onSuccess: () => {
+            setWhisperModel(wm);
+            setUseWhisperX(Boolean(wx));
+          },
+        },
+      );
+    },
+    [handleOpenProjectPath, runSessionLoad],
+  );
+
+  const handleUploadFile = useCallback(
+    (file, wm, wx) => {
+      if (isArchivePath(file?.name)) {
+        return handleOpenProjectUpload(file);
+      }
       const form = new FormData();
       form.append('file', file);
       form.append('whisper_model', wm);
       form.append('use_whisperx', String(wx));
-      const res = await fetch('/api/load-upload', { method: 'POST', body: form });
-      const data = await parseJsonResponse(res, 'Upload failed');
-      setWhisperModel(wm);
-      setUseWhisperX(Boolean(wx));
-      await applyProjectPayload(data);
-      setLoadOpen(false);
-      setStatusMsg(`Loaded ${data.media_info.filename}`);
-    } catch (err) {
-      setErrorMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+      return runSessionLoad(
+        `Uploading & transcribing ${file.name}...`,
+        () => fetch('/api/load-upload', { method: 'POST', body: form }),
+        'Upload failed',
+        {
+          onSuccess: () => {
+            setWhisperModel(wm);
+            setUseWhisperX(Boolean(wx));
+          },
+        },
+      );
+    },
+    [handleOpenProjectUpload, runSessionLoad],
+  );
 
   // Auto-load ?file=... query parameter on mount
   useEffect(() => {
@@ -378,6 +460,102 @@ export default function App() {
 
   // Keep zoomed waveform page synced with moving playhead during playback
   const totalDuration = project?.original_peaks?.duration_sec || project?.media_info?.duration_sec || 0;
+
+  const specVariant = playState.activeTrack === 'B' ? 'patched' : 'original';
+
+  const editVersionKey = useMemo(() => {
+    if (!project) return 'none';
+    if (specVariant === 'original') return 'orig';
+    if (activeEdit) {
+      const idx = activeEdit.selected_candidate_index ?? 0;
+      const rv = respliceVersions[`${activeEdit.edit_id || 'draft'}:${idx}`] || 0;
+      return `e:${activeEdit.edit_id || 'draft'}:c:${idx}:r:${rv}`;
+    }
+    const histKey = (project.history || [])
+      .map((h, i) => h.edit_id || `${i}-${h.task || ''}`)
+      .join(',');
+    return `w:${project.undo_depth || 0}:${project.redo_depth || 0}:${histKey}`;
+  }, [project, specVariant, activeEdit, respliceVersions]);
+
+  // Lazily fetch and cache spectrogram slices when Mix or Spec view mode is active
+  useEffect(() => {
+    if (waveViewMode === 'wave' || !project || totalDuration <= 0) {
+      setSpectrogramLoading(false);
+      return undefined;
+    }
+
+    const effectiveZoom = Math.max(1, zoom || 1);
+    const viewDur = totalDuration / effectiveZoom;
+    const maxStart = Math.max(0, totalDuration - viewDur);
+    const clampedStart = Math.max(0, Math.min(maxStart, viewStartSec));
+    const clampedEnd = Math.min(totalDuration, clampedStart + viewDur);
+    const reqStart = Number(clampedStart.toFixed(3));
+    const reqEnd = Number(Math.max(reqStart + 0.05, clampedEnd).toFixed(3));
+
+    const scopeKey = `${project.project_id}|${specVariant}|${editVersionKey}`;
+    const cacheKey = `${scopeKey}|${reqStart.toFixed(3)}|${reqEnd.toFixed(3)}`;
+
+    const cached = spectrogramCacheRef.current.get(cacheKey);
+    if (cached) {
+      spectrogramCacheRef.current.delete(cacheKey);
+      spectrogramCacheRef.current.set(cacheKey, cached);
+      prevSpecScopeRef.current = scopeKey;
+      setSpectrogram(cached);
+      setSpectrogramLoading(false);
+      return undefined;
+    }
+
+    const scopeChanged = prevSpecScopeRef.current !== scopeKey;
+    prevSpecScopeRef.current = scopeKey;
+    if (scopeChanged) {
+      setSpectrogram(null);
+    }
+    setSpectrogramLoading(true);
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const delayMs = scopeChanged ? 0 : 90;
+
+    const timer = setTimeout(async () => {
+      try {
+        const qs = new URLSearchParams({
+          start_sec: String(reqStart),
+          end_sec: String(reqEnd),
+          max_cols: '480',
+          n_bins: '72',
+        });
+        const res = await fetch(
+          `/api/spectrogram/${project.project_id}/${specVariant}?${qs.toString()}`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) {
+          if (!cancelled) setSpectrogramLoading(false);
+          return;
+        }
+        const data = await res.json();
+        if (cancelled) return;
+        const cache = spectrogramCacheRef.current;
+        cache.set(cacheKey, data);
+        while (cache.size > 32) {
+          const oldestKey = cache.keys().next().value;
+          cache.delete(oldestKey);
+        }
+        setSpectrogram(data);
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      } finally {
+        if (!cancelled) {
+          setSpectrogramLoading(false);
+        }
+      }
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [waveViewMode, project, totalDuration, zoom, viewStartSec, specVariant, editVersionKey]);
   useEffect(() => {
     if (!playState.isPlaying || zoom <= 1 || totalDuration <= 0) return;
     const viewDur = totalDuration / zoom;
@@ -491,6 +669,8 @@ export default function App() {
       const data = await parseJsonResponse(res, 'Resplice failed');
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
+      const rvKey = `${activeEdit.edit_id || 'draft'}:${targetIdx}`;
+      setRespliceVersions((prev) => ({ ...prev, [rvKey]: (prev[rvKey] || 0) + 1 }));
 
       const engine = engineRef.current;
       const ts = Date.now();
@@ -664,15 +844,55 @@ export default function App() {
         setStatusMsg(`Exported ${(data.format || format).toUpperCase()} to ${data.exported_path}`);
       } else {
         const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${project.media_info.filename.replace(/\.[^.]+$/, '')}_patched.${format}`;
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadBlob(blob, `${project.media_info.filename.replace(/\.[^.]+$/, '')}_patched.${format}`);
         setStatusMsg(`Downloaded patched.${format}`);
       }
       setExportOpen(false);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSession = async () => {
+    if (!project) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/project/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project.project_id, output_path: null }),
+      });
+      if (!res.ok) {
+        await parseJsonResponse(res, 'Save session failed');
+      }
+      const blob = await res.blob();
+      const saveName = `${filenameStem || 'linepatch_session'}.linepatch.zip`;
+      downloadBlob(blob, saveName);
+      setStatusMsg(`Saved session ${saveName}`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportReport = async () => {
+    if (!project) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/project/${project.project_id}/report`);
+      const data = await parseJsonResponse(res, 'Report export failed');
+      const reportName =
+        data.filename && data.filename.endsWith('.md')
+          ? data.filename
+          : `${filenameStem || 'linepatch'}_patch_report.md`;
+      const blob = new Blob([data.markdown || ''], { type: 'text/markdown;charset=utf-8' });
+      downloadBlob(blob, reportName);
+      setStatusMsg(`Downloaded ${reportName}`);
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -888,6 +1108,15 @@ export default function App() {
           </button>
           <button
             type="button"
+            className="btn"
+            onClick={handleSaveSession}
+            disabled={!project || busy}
+            title="Save project session, transcript, and edit history as .linepatch.zip"
+          >
+            Save Session
+          </button>
+          <button
+            type="button"
             className="btn btn-patch"
             onClick={() => setExportOpen(true)}
             disabled={!project || busy}
@@ -927,6 +1156,23 @@ export default function App() {
                 </h2>
               </div>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div className="ab-group" role="group" aria-label="Waveform display mode">
+                  {[
+                    { id: 'wave', label: 'Wave' },
+                    { id: 'mix', label: 'Mix' },
+                    { id: 'spec', label: 'Spec' },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`ab-btn ${waveViewMode === m.id ? 'active-mode' : ''}`}
+                      aria-pressed={waveViewMode === m.id}
+                      onClick={() => setWaveViewMode(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
                 <button
                   type="button"
                   className="btn"
@@ -972,6 +1218,9 @@ export default function App() {
               viewStartSec={viewStartSec}
               trimStartMs={trimStartMs}
               trimEndMs={trimEndMs}
+              waveViewMode={waveViewMode}
+              spectrogram={spectrogram}
+              spectrogramLoading={spectrogramLoading}
               onSeek={(sec) => engineRef.current.seek(sec)}
               onZoomChange={setZoom}
               onViewStartChange={setViewStartSec}
@@ -1122,6 +1371,7 @@ export default function App() {
           realignOnCommit={realignOnCommit}
           onRealignOnCommitChange={setRealignOnCommit}
           history={project?.history || []}
+          onExportReport={handleExportReport}
         />
       </main>
 
@@ -1130,6 +1380,8 @@ export default function App() {
         onClose={() => setLoadOpen(false)}
         onLoadPath={handleLoadPath}
         onUploadFile={handleUploadFile}
+        onOpenProjectPath={handleOpenProjectPath}
+        onOpenProjectUpload={handleOpenProjectUpload}
         busy={busy}
       />
 

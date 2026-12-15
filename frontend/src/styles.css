@@ -42,6 +42,14 @@
   --canvas-pause: rgba(71, 85, 105, 0.45);
   --canvas-badge-bg: #0f172a;
   --canvas-badge-fg: #f8fafc;
+  --canvas-spec-bg: #0b101b;
+  --canvas-spec-grid: rgba(226, 232, 240, 0.2);
+  --canvas-spec-air: rgba(125, 211, 252, 0.38);
+  --canvas-spec-wave-a: #38bdf8;
+  --canvas-spec-wave-b: #4ade80;
+  --canvas-spec-playhead: #f8fafc;
+  --canvas-spec-label-bg: rgba(7, 10, 16, 0.76);
+  --canvas-spec-label-fg: #e2e8f0;
 
   --scrollbar-track: #e5e9f0;
   --scrollbar-thumb: #7b879c;
@@ -92,6 +100,14 @@
     --canvas-pause: rgba(148, 163, 184, 0.35);
     --canvas-badge-bg: #0f172a;
     --canvas-badge-fg: #f8fafc;
+    --canvas-spec-bg: #070a10;
+    --canvas-spec-grid: rgba(226, 232, 240, 0.18);
+    --canvas-spec-air: rgba(125, 211, 252, 0.34);
+    --canvas-spec-wave-a: #38bdf8;
+    --canvas-spec-wave-b: #4ade80;
+    --canvas-spec-playhead: #f8fafc;
+    --canvas-spec-label-bg: rgba(7, 10, 16, 0.74);
+    --canvas-spec-label-fg: #e2e8f0;
 
     --scrollbar-track: #111620;
     --scrollbar-thumb: #3d4b66;
@@ -435,6 +451,39 @@ body {
   color: var(--ab-b-fg);
 }
 
+.ab-btn.active-mode {
+  background: var(--accent-primary);
+  color: var(--accent-primary-fg);
+}
+
+.dialog-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+}
+
+.dialog-tab {
+  min-block-size: 32px;
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dialog-tab.active {
+  background: var(--accent-primary);
+  color: var(--accent-primary-fg);
+}
+
 .transcript-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -761,7 +810,9 @@ dialog::backdrop {
   .word-pill.playing,
   .word-pill.search-match,
   .task-chip.active,
-  .candidate-card.active {
+  .candidate-card.active,
+  .ab-btn.active-mode,
+  .dialog-tab.active {
     outline: 2px solid Highlight;
   }
 }

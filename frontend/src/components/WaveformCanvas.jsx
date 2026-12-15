@@ -1,7 +1,43 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 const RULER_CSS_HEIGHT = 22;
 const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+
+// Deep midnight -> studio cyan -> magma violet/rose -> warm amber -> bright gold
+const SPEC_STOPS = [
+  [0.0, 7, 10, 18],
+  [0.14, 10, 42, 74],
+  [0.28, 8, 145, 178],
+  [0.45, 109, 40, 217],
+  [0.64, 219, 39, 119],
+  [0.8, 234, 88, 12],
+  [0.92, 251, 191, 36],
+  [1.0, 255, 251, 235],
+];
+
+const SPEC_LUT = (() => {
+  const lut = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i += 1) {
+    const t = i / 255;
+    let sIdx = 0;
+    while (sIdx < SPEC_STOPS.length - 2 && t > SPEC_STOPS[sIdx + 1][0]) {
+      sIdx += 1;
+    }
+    const [t0, r0, g0, b0] = SPEC_STOPS[sIdx];
+    const [t1, r1, g1, b1] = SPEC_STOPS[sIdx + 1];
+    const span = Math.max(1e-6, t1 - t0);
+    const u = Math.max(0, Math.min(1, (t - t0) / span));
+    lut[i * 3] = Math.round(r0 + (r1 - r0) * u);
+    lut[i * 3 + 1] = Math.round(g0 + (g1 - g0) * u);
+    lut[i * 3 + 2] = Math.round(b0 + (b1 - b0) * u);
+  }
+  return lut;
+})();
+
+function formatFreqKhz(hz) {
+  const khz = hz / 1000;
+  return Math.abs(khz - Math.round(khz)) < 0.05 ? `${Math.round(khz)} kHz` : `${khz.toFixed(1)} kHz`;
+}
 
 function formatRulerTime(sec, step) {
   const safe = Math.max(0, sec);
@@ -28,6 +64,9 @@ export default function WaveformCanvas({
   viewStartSec = 0,
   trimStartMs = 0,
   trimEndMs = 0,
+  waveViewMode = 'wave',
+  spectrogram = null,
+  spectrogramLoading = false,
   onSeek,
   onTrimEdges,
   onZoomChange,
@@ -51,6 +90,56 @@ export default function WaveformCanvas({
   const maxViewStart = Math.max(0, duration - viewDuration);
   const viewStart = Math.max(0, Math.min(maxViewStart, viewStartSec));
   const viewEnd = viewStart + viewDuration;
+
+  const decodedSpec = useMemo(() => {
+    if (!spectrogram?.data_b64 || !spectrogram.cols || !spectrogram.bins) return null;
+    try {
+      const binStr = atob(spectrogram.data_b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i += 1) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const cols = spectrogram.cols;
+      const bins = spectrogram.bins;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = cols;
+      offscreen.height = bins;
+      const offCtx = offscreen.getContext('2d');
+      if (!offCtx) return null;
+      const img = offCtx.createImageData(cols, bins);
+      const rgba = img.data;
+      for (let col = 0; col < cols; col += 1) {
+        const colBase = col * bins;
+        for (let row = 0; row < bins; row += 1) {
+          const bin = bins - 1 - row;
+          const idx = colBase + bin;
+          const v = idx < bytes.length ? bytes[idx] : 0;
+          const lutIdx = v * 3;
+          const p = (row * cols + col) * 4;
+          rgba[p] = SPEC_LUT[lutIdx];
+          rgba[p + 1] = SPEC_LUT[lutIdx + 1];
+          rgba[p + 2] = SPEC_LUT[lutIdx + 2];
+          rgba[p + 3] = 255;
+        }
+      }
+      offCtx.putImageData(img, 0, 0);
+      const startSec = Number.isFinite(spectrogram.start_sec) ? spectrogram.start_sec : 0;
+      const endSec = Number.isFinite(spectrogram.end_sec)
+        ? spectrogram.end_sec
+        : startSec + (spectrogram.duration_sec || 0);
+      return {
+        canvas: offscreen,
+        cols,
+        bins,
+        startSec,
+        endSec,
+        durationSec: Math.max(0, endSec - startSec),
+        nyquistHz: spectrogram.nyquist_hz || (spectrogram.sample_rate ? spectrogram.sample_rate / 2 : 24000),
+      };
+    } catch {
+      return null;
+    }
+  }, [spectrogram]);
 
   // Observe container resize so the backing bitmap always matches exact device pixels.
   useEffect(() => {
@@ -146,6 +235,14 @@ export default function WaveformCanvas({
       pause: tok('--canvas-pause', 'rgba(148, 163, 184, 0.35)'),
       badgeBg: tok('--canvas-badge-bg', '#0f172a'),
       badgeFg: tok('--canvas-badge-fg', '#f8fafc'),
+      specBg: tok('--canvas-spec-bg', '#070a10'),
+      specGrid: tok('--canvas-spec-grid', 'rgba(226, 232, 240, 0.18)'),
+      specAir: tok('--canvas-spec-air', 'rgba(125, 211, 252, 0.34)'),
+      specWaveA: tok('--canvas-spec-wave-a', '#38bdf8'),
+      specWaveB: tok('--canvas-spec-wave-b', '#4ade80'),
+      specPlayhead: tok('--canvas-spec-playhead', '#f8fafc'),
+      specLabelBg: tok('--canvas-spec-label-bg', 'rgba(7, 10, 16, 0.74)'),
+      specLabelFg: tok('--canvas-spec-label-fg', '#e2e8f0'),
     };
 
     const ctx = canvas.getContext('2d');
@@ -165,6 +262,8 @@ export default function WaveformCanvas({
     const waveH = Math.max(60, height - waveTop);
     const midY = waveTop + waveH / 2;
     const toX = (sec) => ((sec - viewStart) / viewDuration) * width;
+    const showSpec = waveViewMode !== 'wave';
+    const showWave = waveViewMode !== 'spec';
 
     // 1. Subtle Time Ruler along top
     ctx.fillStyle = colors.rulerBg;
@@ -200,6 +299,63 @@ export default function WaveformCanvas({
         ctx.fillText(label, labelX, rulerH * 0.48);
         lastLabelEndX = labelX + labelW;
       }
+    }
+
+    // 1b. Studio spectrogram heatmap backdrop + frequency grid lines (Mix / Spec modes)
+    const nyquistHz = decodedSpec?.nyquistHz || (originalPeaks?.sample_rate ? originalPeaks.sample_rate / 2 : 24000);
+    const freqRefs = [];
+    if (showSpec) {
+      ctx.fillStyle = colors.specBg;
+      ctx.fillRect(0, waveTop, width, waveH);
+
+      if (decodedSpec && decodedSpec.durationSec > 0) {
+        const overlapStart = Math.max(viewStart, decodedSpec.startSec);
+        const overlapEnd = Math.min(viewEnd, decodedSpec.endSec);
+        if (overlapEnd > overlapStart) {
+          const sx = ((overlapStart - decodedSpec.startSec) / decodedSpec.durationSec) * decodedSpec.cols;
+          const sw = ((overlapEnd - overlapStart) / decodedSpec.durationSec) * decodedSpec.cols;
+          const dx = toX(overlapStart);
+          const dw = Math.max(1, toX(overlapEnd) - dx);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, waveTop, width, waveH);
+          ctx.clip();
+          ctx.globalAlpha = waveViewMode === 'mix' ? 0.55 : 1.0;
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(decodedSpec.canvas, sx, 0, sw, decodedSpec.bins, dx, waveTop, dw, waveH);
+          ctx.restore();
+        }
+      } else if (spectrogramLoading && waveViewMode === 'spec') {
+        ctx.save();
+        ctx.fillStyle = colors.specLabelFg;
+        ctx.font = `${12 * dpr}px ui-monospace, Consolas, monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('Generating spectrogram...', width / 2, waveTop + waveH / 2);
+        ctx.restore();
+      }
+
+      if (4000 < nyquistHz * 0.9) {
+        freqRefs.push({ hz: 4000, label: '4 kHz', isAir: false, isNyq: false });
+      }
+      if (12000 < nyquistHz * 0.9) {
+        freqRefs.push({ hz: 12000, label: '12 kHz air', isAir: true, isNyq: false });
+      }
+      freqRefs.push({ hz: nyquistHz, label: `${formatFreqKhz(nyquistHz)} Nyq`, isAir: false, isNyq: true });
+
+      ctx.save();
+      ctx.lineWidth = 1 * dpr;
+      for (const ref of freqRefs) {
+        const y = ref.isNyq ? waveTop + 0.5 * dpr : waveTop + waveH * (1 - ref.hz / nyquistHz);
+        ctx.strokeStyle = ref.isAir ? colors.specAir : colors.specGrid;
+        ctx.setLineDash(ref.isAir ? [5 * dpr, 4 * dpr] : []);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     // 2. Highlight <=24s context window & selected word span
@@ -273,54 +429,102 @@ export default function WaveformCanvas({
       }
     }
 
-    // 5. Center axis line
-    ctx.strokeStyle = colors.grid;
-    ctx.lineWidth = 1 * dpr;
-    ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(width, midY);
-    ctx.stroke();
+    // 5. Center axis line & 6. Waveform bars (hidden in pure Spec mode)
+    if (showWave) {
+      ctx.strokeStyle = showSpec ? colors.specGrid : colors.grid;
+      ctx.lineWidth = 1 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(width, midY);
+      ctx.stroke();
 
-    // 6. Render waveform bars
-    const drawWave = (peaks, color, alpha = 1.0) => {
-      if (!peaks?.mins?.length) return;
-      const n = peaks.mins.length;
-      const startBucket = Math.max(0, Math.floor((viewStart / duration) * n));
-      const endBucket = Math.min(n - 1, Math.ceil((viewEnd / duration) * n));
+      const drawWave = (peaks, color, alpha = 1.0) => {
+        if (!peaks?.mins?.length) return;
+        const n = peaks.mins.length;
+        const startBucket = Math.max(0, Math.floor((viewStart / duration) * n));
+        const endBucket = Math.min(n - 1, Math.ceil((viewEnd / duration) * n));
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = color;
+        const barStep = Math.max(1, Math.floor((endBucket - startBucket) / (width / (1.5 * dpr))));
+        const amp = waveH * 0.44;
+        for (let i = startBucket; i <= endBucket; i += barStep) {
+          const t = (i / n) * duration;
+          const x = toX(t);
+          const minV = peaks.mins[i];
+          const maxV = peaks.maxs[i];
+          const yTop = midY - maxV * amp;
+          const yBot = midY - minV * amp;
+          const h = Math.max(1.5 * dpr, yBot - yTop);
+          ctx.fillRect(x, yTop, Math.max(1.5 * dpr, (width / (endBucket - startBucket + 1)) * barStep), h);
+        }
+        ctx.restore();
+      };
+
+      const waveA = showSpec ? colors.specWaveA : colors.waveA;
+      const waveB = showSpec ? colors.specWaveB : colors.waveB;
+      if (activeTrack === 'B' && patchedPeaks) {
+        drawWave(originalPeaks, waveA, showSpec ? 0.3 : 0.25);
+        drawWave(patchedPeaks, waveB, showSpec ? 0.96 : 0.92);
+      } else {
+        drawWave(originalPeaks, waveA, showSpec ? 0.95 : 0.9);
+      }
+    }
+
+    // 6b. Left-margin frequency labels (drawn above spectrogram & waveforms)
+    if (showSpec && freqRefs.length > 0) {
       ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = color;
-      const barStep = Math.max(1, Math.floor((endBucket - startBucket) / (width / (1.5 * dpr))));
-      const amp = waveH * 0.44;
-      for (let i = startBucket; i <= endBucket; i += barStep) {
-        const t = (i / n) * duration;
-        const x = toX(t);
-        const minV = peaks.mins[i];
-        const maxV = peaks.maxs[i];
-        const yTop = midY - maxV * amp;
-        const yBot = midY - minV * amp;
-        const h = Math.max(1.5 * dpr, yBot - yTop);
-        ctx.fillRect(x, yTop, Math.max(1.5 * dpr, (width / (endBucket - startBucket + 1)) * barStep), h);
+      ctx.font = `600 ${9.5 * dpr}px ui-monospace, Consolas, monospace`;
+      ctx.textBaseline = 'middle';
+      const padX = 4 * dpr;
+      const pillH = 13 * dpr;
+      for (const ref of freqRefs) {
+        const y = ref.isNyq ? waveTop + 0.5 * dpr : waveTop + waveH * (1 - ref.hz / nyquistHz);
+        const textW = ctx.measureText(ref.label).width;
+        const pillW = textW + padX * 2;
+        const pillY = ref.isNyq
+          ? waveTop + 4 * dpr
+          : Math.max(waveTop + 20 * dpr, Math.min(waveTop + waveH - pillH - 4 * dpr, y - pillH / 2));
+        ctx.fillStyle = colors.specLabelBg;
+        ctx.fillRect(5 * dpr, pillY, pillW, pillH);
+        ctx.fillStyle = ref.isAir ? '#7dd3fc' : colors.specLabelFg;
+        ctx.fillText(ref.label, 5 * dpr + padX, pillY + pillH / 2);
       }
       ctx.restore();
-    };
-
-    if (activeTrack === 'B' && patchedPeaks) {
-      drawWave(originalPeaks, colors.waveA, 0.25);
-      drawWave(patchedPeaks, colors.waveB, 0.92);
-    } else {
-      drawWave(originalPeaks, colors.waveA, 0.9);
     }
 
     // 7. Playhead needle + top cap
     if (currentTime >= viewStart && currentTime <= viewEnd) {
       const px = toX(currentTime);
-      ctx.strokeStyle = colors.playhead;
-      ctx.lineWidth = 2 * dpr;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, height);
-      ctx.stroke();
+      if (showSpec) {
+        ctx.strokeStyle = colors.playhead;
+        ctx.lineWidth = 2 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, waveTop);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(7, 10, 16, 0.65)';
+        ctx.lineWidth = 3.5 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(px, waveTop);
+        ctx.lineTo(px, height);
+        ctx.stroke();
+
+        ctx.strokeStyle = colors.specPlayhead;
+        ctx.lineWidth = 1.8 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(px, waveTop);
+        ctx.lineTo(px, height);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = colors.playhead;
+        ctx.lineWidth = 2 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, height);
+        ctx.stroke();
+      }
 
       ctx.fillStyle = colors.playhead;
       ctx.beginPath();
@@ -346,6 +550,9 @@ export default function WaveformCanvas({
     dragPreview,
     canvasSize,
     themeTick,
+    waveViewMode,
+    decodedSpec,
+    spectrogramLoading,
   ]);
 
   const secForClientX = (clientX) => {

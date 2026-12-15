@@ -43,7 +43,7 @@ def test_real_gpu_speech_patch_and_roundtrip_asr(tmp_path: Path):
         task="replace",
         new_text="triumph",
         model_variant="flash",
-        num_takes=2,
+        num_takes=3,
         preserve_duration=True,
         whisper_model="small",
         whisper_device="cpu",
@@ -53,7 +53,7 @@ def test_real_gpu_speech_patch_and_roundtrip_asr(tmp_path: Path):
     assert peak_gib < 23.0, f"Peak VRAM {peak_gib:.2f} GiB too high for 24 GB 4090"
 
     best = record.active_candidate
-    assert len(record.candidates) == 2
+    assert len(record.candidates) == 3
     assert best.patched_audio.shape == session.original_audio.shape
     assert np.array_equal(
         best.patched_audio[:, : best.metrics.fade_in_start_sample],

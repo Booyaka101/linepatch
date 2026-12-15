@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import math
@@ -15,7 +16,7 @@ from typing import Any
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
+from scipy.signal import resample_poly, stft
 
 from linepatch.exceptions import ExportError, MediaLoadError, UnsupportedMediaError
 
@@ -293,6 +294,120 @@ def compute_waveform_peaks(audio: np.ndarray, sr: int, num_buckets: int = 1200) 
         "mins": [round(float(v), 4) for v in mins],
         "maxs": [round(float(v), 4) for v in maxs],
         "rms": [round(float(v), 4) for v in rmss],
+    }
+
+
+def clamp_time_window(
+    num_samples: int,
+    sr: int,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+) -> tuple[float, float, float]:
+    """Clamp `(start_sec, end_sec)` to `[0, duration_sec]` and return `(start, end, duration)`."""
+    total_dur = float(num_samples) / float(sr) if num_samples > 0 and sr > 0 else 0.0
+    s_sec = 0.0 if not math.isfinite(start_sec) else max(0.0, min(total_dur, float(start_sec)))
+    raw_end = total_dur if (end_sec is None or not math.isfinite(end_sec)) else float(end_sec)
+    e_sec = max(s_sec, min(total_dur, raw_end))
+    return s_sec, e_sec, total_dur
+
+
+def compute_spectrogram_data(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    max_cols: int = 480,
+    n_bins: int = 72,
+) -> dict[str, Any]:
+    """Compute quantized dB STFT spectrogram `[cols, n_bins]` encoded as base64 uint8 bytes."""
+    if sr <= 0:
+        raise ValueError(f"Sample rate must be positive, got {sr}.")
+
+    max_cols = max(1, int(max_cols))
+    n_bins = max(1, int(n_bins))
+    total_samples = int(audio.shape[-1]) if audio.ndim > 0 else 0
+    s_sec, e_sec, total_dur = clamp_time_window(total_samples, sr, start_sec, end_sec)
+
+    start_idx = max(0, min(total_samples, int(round(s_sec * sr))))
+    end_idx = max(start_idx, min(total_samples, int(round(e_sec * sr))))
+    seg_len = end_idx - start_idx
+
+    min_db = -85.0
+    max_db = -5.0
+    if seg_len <= 0:
+        return {
+            "sample_rate": int(sr),
+            "nyquist_hz": float(sr) / 2.0,
+            "start_sec": float(s_sec),
+            "end_sec": float(e_sec),
+            "duration_sec": float(total_dur),
+            "cols": 0,
+            "bins": int(n_bins),
+            "min_db": min_db,
+            "max_db": max_db,
+            "data_b64": "",
+        }
+
+    # Mix down only the requested window to avoid averaging an entire long buffer on zoom requests.
+    if audio.ndim == 1:
+        seg = np.asarray(audio[start_idx:end_idx], dtype=np.float32)
+    else:
+        sliced = audio[:, start_idx:end_idx]
+        seg = sliced.mean(axis=0, dtype=np.float32) if sliced.shape[0] > 1 else np.asarray(sliced[0], dtype=np.float32)
+
+    if seg_len < 64:
+        if seg_len == 1:
+            seg = np.array([seg[0], 0.0], dtype=np.float32)
+        nperseg = int(seg.shape[0])
+        noverlap = nperseg // 2
+        window = "boxcar" if nperseg < 4 else "hann"
+    elif seg_len < 128:
+        nperseg = 64
+        noverlap = 48
+        window = "hann"
+    else:
+        target = min(1024, max(128, seg_len // 32))
+        nperseg = 1 << (target.bit_length() - 1)
+        noverlap = (nperseg // 2) if seg_len > 4_000_000 else ((nperseg * 3) // 4)
+        window = "hann"
+
+    # Guarantee enough FFT bins so every vertical output bin receives at least one frequency row.
+    min_nfft = max(512, 1 << (2 * n_bins - 1).bit_length())
+    nfft = max(min_nfft, nperseg)
+
+    _, _, zxx = stft(seg, fs=sr, window=window, nperseg=nperseg, noverlap=noverlap, nfft=nfft)
+    mag = np.abs(zxx).astype(np.float32, copy=False)
+    n_freqs, n_frames = mag.shape
+
+    # Peak pooling across frequency and time preserves narrow harmonics and transient sibilants.
+    f_starts = np.linspace(0, n_freqs, n_bins + 1, dtype=np.int64)[:-1]
+    binned_f = np.maximum.reduceat(mag, f_starts, axis=0)
+
+    cols = max(1, min(max_cols, n_frames))
+    if cols < n_frames:
+        c_starts = np.linspace(0, n_frames, cols + 1, dtype=np.int64)[:-1]
+        binned = np.maximum.reduceat(binned_f, c_starts, axis=1)
+    else:
+        binned = binned_f
+
+    db = 20.0 * np.log10(binned + 1e-6)
+    norm = np.clip((db - min_db) / (max_db - min_db), 0.0, 1.0)
+    quantized = np.rint(norm * 255.0).astype(np.uint8)
+    raw_bytes = np.ascontiguousarray(quantized.T, dtype=np.uint8).tobytes()
+    data_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+    return {
+        "sample_rate": int(sr),
+        "nyquist_hz": float(sr) / 2.0,
+        "start_sec": float(s_sec),
+        "end_sec": float(e_sec),
+        "duration_sec": float(total_dur),
+        "cols": int(cols),
+        "bins": int(n_bins),
+        "min_db": min_db,
+        "max_db": max_db,
+        "data_b64": data_b64,
     }
 
 

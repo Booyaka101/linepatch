@@ -65,6 +65,7 @@ export default function SurgerySidebar({
   realignOnCommit,
   onRealignOnCommitChange,
   history,
+  onExportReport,
 }) {
   const needsNewText = ['replace', 'insert_before', 'insert_after', 'lyric_edit'].includes(task);
   const needsAnchor = ['insert_before', 'insert_after', 'add_nonverbal'].includes(task);
@@ -320,6 +321,14 @@ export default function SurgerySidebar({
             </div>
           </div>
 
+          {activeEdit.separation_backend && (
+            <div style={{ marginBottom: 8 }}>
+              <span className="status-pill mono" title="Vocal separation backend used for Vocal Mode remix">
+                stems: {activeEdit.separation_backend}
+              </span>
+            </div>
+          )}
+
           <label className="switch-row" htmlFor="realign-commit-toggle">
             <span>Re-align ASR on Commit</span>
             <input
@@ -334,6 +343,11 @@ export default function SurgerySidebar({
             const isSelected = c.index === activeEdit.selected_candidate_index;
             const v = c.verification;
             const m = c.splice_metrics;
+            const gainText =
+              typeof m.gain_applied_db === 'number'
+                ? ` · ${m.gain_applied_db >= 0 ? '+' : ''}${m.gain_applied_db.toFixed(1)} dB`
+                : '';
+            const fitText = typeof m.time_fit_ratio === 'number' ? ` · fit ${m.time_fit_ratio.toFixed(2)}x` : '';
             return (
               <div key={c.index} className={`candidate-card ${isSelected ? 'active' : ''}`}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
@@ -348,7 +362,7 @@ export default function SurgerySidebar({
                   ASR heard: <strong style={{ color: 'var(--text-primary)' }}>&ldquo;{v.transcribed_target_text || v.transcribed_text}&rdquo;</strong>
                 </div>
                 <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginBottom: 8 }}>
-                  target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}) · Δ {m.duration_delta_samples} samp{m.hf_air_applied ? ' · +HF air' : ''}
+                  target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}){gainText}{fitText} · Δ {m.duration_delta_samples} samp{m.hf_air_applied ? ' · +HF air' : ''}
                 </div>
                 <button
                   type="button"
@@ -430,7 +444,18 @@ export default function SurgerySidebar({
 
       {history && history.length > 0 && (
         <div className="history-panel">
-          <h3 className="panel-title">Patch History ({history.length})</h3>
+          <div className="panel-header" style={{ marginBottom: 6 }}>
+            <h3 className="panel-title">Patch History ({history.length})</h3>
+            <button
+              type="button"
+              className="btn"
+              onClick={onExportReport}
+              disabled={!hasProject || busy}
+              title="Download Markdown patch report"
+            >
+              Export Report (.md)
+            </button>
+          </div>
           <ol className="history-list">
             {history.map((item, idx) => (
               <li key={item.edit_id || idx} className="history-item">

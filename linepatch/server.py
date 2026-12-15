@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -20,7 +22,12 @@ from starlette.background import BackgroundTask
 from linepatch import __version__
 from linepatch.auk_bridge import EditTask
 from linepatch.exceptions import LinePatchError
-from linepatch.media import find_ffmpeg_tools, validate_media_path
+from linepatch.media import (
+    clamp_time_window,
+    compute_spectrogram_data,
+    find_ffmpeg_tools,
+    validate_media_path,
+)
 from linepatch.models import (
     ModelVariant,
     get_download_state,
@@ -29,6 +36,7 @@ from linepatch.models import (
     start_background_download,
 )
 from linepatch.pipeline import (
+    ProjectSession,
     ProjectStore,
     commit_pending_edit,
     discard_pending_edit,
@@ -41,6 +49,11 @@ from linepatch.pipeline import (
     resplice_pending_edit,
     select_candidate,
     undo_last_commit,
+)
+from linepatch.project_io import (
+    build_patch_report_markdown,
+    load_project_archive,
+    save_project_archive,
 )
 
 
@@ -111,6 +124,48 @@ class ExportRequest(BaseModel):
 class DownloadRequest(BaseModel):
     variant: ModelVariant = "flash"
     include_base: bool = False
+
+
+class SaveProjectRequest(BaseModel):
+    project_id: str
+    output_path: str | None = None
+
+
+class OpenProjectRequest(BaseModel):
+    path: str
+
+
+def _resolve_audio_variant(session: ProjectSession, variant: str) -> np.ndarray:
+    """Resolve an audio variant identifier (`original`, `working`, `patched`, `candidate-N`)."""
+    if variant == "original":
+        return session.original_audio
+    if variant == "working":
+        return session.working_audio
+    if variant == "patched":
+        return session.active_patched_audio
+    if variant.startswith("candidate-"):
+        try:
+            idx = int(variant.split("-", 1)[1])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid candidate variant '{variant}'.") from exc
+        if session.current_edit is None:
+            raise HTTPException(status_code=404, detail="No active edit candidates.")
+        cand = next((c for c in session.current_edit.candidates if c.index == idx), None)
+        if cand is None:
+            raise HTTPException(status_code=404, detail=f"Candidate {idx} not found.")
+        return cand.patched_audio
+    raise HTTPException(status_code=400, detail=f"Unknown audio variant '{variant}'.")
+
+
+def _register_session(store: ProjectStore, session: ProjectSession) -> dict[str, Any]:
+    """Store a session and return its initial load payload."""
+    store.create_session(session)
+    return session.to_load_payload()
+
+
+def _project_stem(session: ProjectSession) -> str:
+    stem = Path(session.media_info.filename).stem.replace('"', "").strip()
+    return stem or "project"
 
 
 def _edit_request_kwargs(req: EditRequest, *, include_execution: bool = False) -> dict[str, Any]:
@@ -222,8 +277,7 @@ def create_app(
             language=req.language,
             use_whisperx=req.use_whisperx,
         )
-        app.state.store.create_session(session)
-        return session.to_load_payload()
+        return _register_session(app.state.store, session)
 
     @app.post("/api/load-upload")
     async def load_from_upload(
@@ -247,8 +301,7 @@ def create_app(
             language=language or None,
             use_whisperx=use_whisperx,
         )
-        app.state.store.create_session(session)
-        return session.to_load_payload()
+        return _register_session(app.state.store, session)
 
     @app.post("/api/preview-slice")
     def preview_slice(req: EditRequest) -> dict[str, Any]:
@@ -322,25 +375,7 @@ def create_app(
     @app.get("/api/audio/{project_id}/{variant}")
     def stream_audio(project_id: str, variant: str, request: Request):
         session = app.state.store.get(project_id)
-        if variant == "original":
-            audio = session.original_audio
-        elif variant == "working":
-            audio = session.working_audio
-        elif variant == "patched":
-            audio = session.active_patched_audio
-        elif variant.startswith("candidate-"):
-            try:
-                idx = int(variant.split("-", 1)[1])
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid candidate variant '{variant}'.") from exc
-            if session.current_edit is None:
-                raise HTTPException(status_code=404, detail="No active edit candidates.")
-            cand = next((c for c in session.current_edit.candidates if c.index == idx), None)
-            if cand is None:
-                raise HTTPException(status_code=404, detail=f"Candidate {idx} not found.")
-            audio = cand.patched_audio
-        else:
-            raise HTTPException(status_code=400, detail=f"Unknown audio variant '{variant}'.")
+        audio = _resolve_audio_variant(session, variant)
 
         wav_bytes = session.get_cached_wav(variant, audio, session.sample_rate)
         total_len = len(wav_bytes)
@@ -369,6 +404,81 @@ def create_app(
             headers={"Accept-Ranges": "bytes", "Content-Length": str(total_len)},
         )
 
+    @app.get("/api/spectrogram/{project_id}/{variant}")
+    def get_spectrogram(
+        project_id: str,
+        variant: str,
+        start_sec: float = 0.0,
+        end_sec: float | None = None,
+        max_cols: int = 480,
+        n_bins: int = 72,
+    ):
+        session = app.state.store.get(project_id)
+        audio = _resolve_audio_variant(session, variant)
+        num_samples = int(audio.shape[-1]) if audio.ndim > 0 else 0
+        s, e, _ = clamp_time_window(num_samples, session.sample_rate, start_sec, end_sec)
+        cols_clamped = max(64, min(1024, int(max_cols)))
+        bins_clamped = max(24, min(128, int(n_bins)))
+        cache_key = (f"spec:{s:.4f}:{e:.4f}:{cols_clamped}:{bins_clamped}:{variant}", id(audio))
+
+        with session.lock:
+            cached = session.audio_cache.pop(cache_key, None)
+            if cached is not None:
+                session.audio_cache[cache_key] = cached
+                return Response(content=cached, media_type="application/json")
+
+        spec = compute_spectrogram_data(
+            audio,
+            session.sample_rate,
+            start_sec=s,
+            end_sec=e,
+            max_cols=cols_clamped,
+            n_bins=bins_clamped,
+        )
+        payload_bytes = json.dumps(spec, separators=(",", ":")).encode("utf-8")
+        with session.lock:
+            session.audio_cache.pop(cache_key, None)
+            while len(session.audio_cache) >= 12:
+                session.audio_cache.pop(next(iter(session.audio_cache)), None)
+            session.audio_cache[cache_key] = payload_bytes
+        return Response(content=payload_bytes, media_type="application/json")
+
+    @app.post("/api/project/save")
+    def save_project(req: SaveProjectRequest):
+        session = app.state.store.get(req.project_id)
+        output_path = req.output_path if (req.output_path and req.output_path.strip()) else None
+        result = save_project_archive(session, output_path)
+        if output_path is not None:
+            saved = Path(result)
+            return {"saved_path": str(saved), "size_bytes": saved.stat().st_size}
+        stem = _project_stem(session)
+        return Response(
+            content=result,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{stem}.linepatch.zip"'},
+        )
+
+    @app.post("/api/project/open")
+    def open_project(req: OpenProjectRequest) -> dict[str, Any]:
+        return _register_session(app.state.store, load_project_archive(req.path))
+
+    @app.post("/api/project/open-upload")
+    async def open_project_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+        raw = await file.read()
+        if not raw:
+            raise ValueError("Uploaded project archive is empty.")
+        return _register_session(app.state.store, load_project_archive(raw))
+
+    @app.get("/api/project/{project_id}/report")
+    def project_report(project_id: str) -> dict[str, Any]:
+        session = app.state.store.get(project_id)
+        stem = _project_stem(session)
+        return {
+            "filename": f"{stem}_patch_report.md",
+            "markdown": build_patch_report_markdown(session),
+            "history": session.history,
+        }
+
     @app.post("/api/export")
     def export_audio(req: ExportRequest):
         session = app.state.store.get(req.project_id)
@@ -380,7 +490,7 @@ def create_app(
                 "format": out_path.suffix.lstrip("."),
             }
 
-        stem = Path(session.media_info.filename).stem
+        stem = _project_stem(session)
         ext = f".{req.format}"
         with tempfile.NamedTemporaryFile(prefix=f"{stem}_patched_", suffix=ext, delete=False) as tmp:
             tmp_out = Path(tmp.name)

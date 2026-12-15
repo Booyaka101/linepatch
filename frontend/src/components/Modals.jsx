@@ -1,8 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 
-export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy }) {
+export function LoadMediaDialog({
+  open,
+  onClose,
+  onLoadPath,
+  onUploadFile,
+  onOpenProjectPath,
+  onOpenProjectUpload,
+  busy,
+}) {
   const ref = useRef(null);
+  const [mode, setMode] = useState('media');
   const [localPath, setLocalPath] = useState('');
+  const [sessionPath, setSessionPath] = useState('');
   const [whisperModel, setWhisperModel] = useState('small');
   const [useWhisperX, setUseWhisperX] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -10,21 +20,44 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
   useEffect(() => {
     const dlg = ref.current;
     if (!dlg) return;
-    if (open && !dlg.open) dlg.showModal();
+    if (open && !dlg.open) {
+      setMode('media');
+      dlg.showModal();
+    }
     if (!open && dlg.open) dlg.close();
   }, [open]);
 
+  const isSessionTab = mode === 'session';
+  const activePath = isSessionTab ? sessionPath : localPath;
+
+  const openZipPath = onOpenProjectPath || onLoadPath;
+  const openZipFile = onOpenProjectUpload || onUploadFile;
+
   const submitPath = (e) => {
     e.preventDefault();
-    if (!localPath.trim()) return;
-    onLoadPath(localPath.trim(), whisperModel, useWhisperX);
+    const trimmed = activePath.trim();
+    if (!trimmed) return;
+    if (isSessionTab || /\.zip$/i.test(trimmed)) {
+      openZipPath(trimmed);
+      return;
+    }
+    onLoadPath(trimmed, whisperModel, useWhisperX);
+  };
+
+  const handleUploadedFile = (file) => {
+    if (!file) return;
+    if (isSessionTab || /\.zip$/i.test(file.name || '')) {
+      openZipFile(file);
+      return;
+    }
+    onUploadFile(file, whisperModel, useWhisperX);
   };
 
   const handleDrop = (e) => {
     e.preventDefault();
     setDragging(false);
     const file = e.dataTransfer?.files?.[0];
-    if (file) onUploadFile(file, whisperModel, useWhisperX);
+    handleUploadedFile(file);
   };
 
   return (
@@ -35,50 +68,91 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
       onClose={onClose}
     >
       <h1 id="load-dialog-title" style={{ marginTop: 0, fontSize: '1.15rem' }}>
-        Load Local Media
+        {isSessionTab ? 'Open Saved Session' : 'Load Local Media'}
       </h1>
-      <form onSubmit={submitPath}>
-        <div className="field-group">
-          <label htmlFor="local-path-input" className="field-label">
-            Local File Path (.wav, .mp3, .flac, .mp4, .mkv)
-          </label>
-          <input
-            id="local-path-input"
-            className="input"
-            type="text"
-            autoFocus
-            value={localPath}
-            onChange={(e) => setLocalPath(e.target.value)}
-            placeholder="D:\Audio\podcast_ep12_48k_stereo.wav"
-          />
-        </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-          <div className="field-group">
-            <label htmlFor="whisper-model-select" className="field-label">Whisper Alignment Model</label>
-            <select
-              id="whisper-model-select"
-              className="select"
-              value={whisperModel}
-              onChange={(e) => setWhisperModel(e.target.value)}
-            >
-              <option value="tiny">tiny (fastest)</option>
-              <option value="small">small (recommended)</option>
-              <option value="large-v3">large-v3 (highest accuracy)</option>
-            </select>
-          </div>
-          <div className="field-group" style={{ justifyContent: 'end' }}>
-            <label className="switch-row" htmlFor="whisperx-check" style={{ marginBottom: 0 }}>
-              <span>Use WhisperX</span>
+      <div className="dialog-tabs" role="tablist" aria-label="Load source type">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={!isSessionTab}
+          className={`dialog-tab ${!isSessionTab ? 'active' : ''}`}
+          onClick={() => setMode('media')}
+        >
+          Load Local Media
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isSessionTab}
+          className={`dialog-tab ${isSessionTab ? 'active' : ''}`}
+          onClick={() => setMode('session')}
+        >
+          Open Saved Session (.linepatch.zip)
+        </button>
+      </div>
+
+      <form onSubmit={submitPath}>
+        {!isSessionTab ? (
+          <>
+            <div className="field-group">
+              <label htmlFor="local-path-input" className="field-label">
+                Local File Path (.wav, .mp3, .flac, .mp4, .mkv, or .linepatch.zip)
+              </label>
               <input
-                id="whisperx-check"
-                type="checkbox"
-                checked={useWhisperX}
-                onChange={(e) => setUseWhisperX(e.target.checked)}
+                id="local-path-input"
+                className="input"
+                type="text"
+                autoFocus
+                value={localPath}
+                onChange={(e) => setLocalPath(e.target.value)}
+                placeholder="D:\Audio\podcast_ep12_48k_stereo.wav"
               />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="field-group">
+                <label htmlFor="whisper-model-select" className="field-label">Whisper Alignment Model</label>
+                <select
+                  id="whisper-model-select"
+                  className="select"
+                  value={whisperModel}
+                  onChange={(e) => setWhisperModel(e.target.value)}
+                >
+                  <option value="tiny">tiny (fastest)</option>
+                  <option value="small">small (recommended)</option>
+                  <option value="large-v3">large-v3 (highest accuracy)</option>
+                </select>
+              </div>
+              <div className="field-group" style={{ justifyContent: 'end' }}>
+                <label className="switch-row" htmlFor="whisperx-check" style={{ marginBottom: 0 }}>
+                  <span>Use WhisperX</span>
+                  <input
+                    id="whisperx-check"
+                    type="checkbox"
+                    checked={useWhisperX}
+                    onChange={(e) => setUseWhisperX(e.target.checked)}
+                  />
+                </label>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="field-group">
+            <label htmlFor="session-path-input" className="field-label">
+              Saved Session Archive Path (.linepatch.zip)
             </label>
+            <input
+              id="session-path-input"
+              className="input"
+              type="text"
+              autoFocus
+              value={sessionPath}
+              onChange={(e) => setSessionPath(e.target.value)}
+              placeholder="D:\Audio\podcast_ep12.linepatch.zip"
+            />
           </div>
-        </div>
+        )}
 
         <div
           className={`dropzone ${dragging ? 'dragging' : ''}`}
@@ -90,19 +164,24 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
           onDrop={handleDrop}
         >
           <p style={{ margin: '0 0 8px', fontSize: '0.88rem', color: 'var(--text-muted)' }}>
-            Or drop an audio/video file here to upload
+            {isSessionTab
+              ? 'Or drop a .linepatch.zip archive here to restore session'
+              : 'Or drop an audio/video file (or .linepatch.zip) here to upload'}
           </p>
-          <label htmlFor="file-upload-input" className="btn file-upload-label">
-            Choose File...
+          <label
+            htmlFor={isSessionTab ? 'session-upload-input' : 'file-upload-input'}
+            className="btn file-upload-label"
+          >
+            {isSessionTab ? 'Choose .linepatch.zip...' : 'Choose File...'}
             <input
-              id="file-upload-input"
+              id={isSessionTab ? 'session-upload-input' : 'file-upload-input'}
               className="sr-only"
               type="file"
-              accept=".wav,.mp3,.flac,.mp4,.mkv"
+              accept={isSessionTab ? '.zip,.linepatch.zip' : '.wav,.mp3,.flac,.mp4,.mkv,.zip'}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 e.target.value = '';
-                if (file) onUploadFile(file, whisperModel, useWhisperX);
+                handleUploadedFile(file);
               }}
             />
           </label>
@@ -112,8 +191,14 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !localPath.trim()}>
-            {busy ? 'Transcribing...' : 'Load & Transcribe'}
+          <button type="submit" className="btn btn-primary" disabled={busy || !activePath.trim()}>
+            {isSessionTab
+              ? busy
+                ? 'Opening Session...'
+                : 'Open Session'
+              : busy
+                ? 'Transcribing...'
+                : 'Load & Transcribe'}
           </button>
         </div>
       </form>

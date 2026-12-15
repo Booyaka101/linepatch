@@ -18,7 +18,8 @@ LinePatch aligns every word with `faster-whisper`, isolates a silence-padded win
 - **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to projection-scaled AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
 - **Two-take round-trip verification & instant switching:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, ranks candidates by target-span WER, context preservation, and slot duration fit, and preloads takes for instant `1`/`2` A/B/C auditioning.
 - **Bit-exact stereo preservation, WSOLA time-fit & HF air extension:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt, 12-19.5 kHz studio air synthesis, and LUFS matching (preserving relative loudness for `Volume` edits), performs pitch- and formant-preserving stereo WSOLA timing adjustment plus a 35 ms equal-power raised-cosine crossfade, absorbs minor word deltas in adjacent pause silence, and leaves samples outside the edit window bit-exact.
-- **DAW timeline zoom, fine-trim & edit history:** Up to `64x` zoom (`Zoom Span`, wheel zoom, horizontal pan scrollbar, time ruler), draggable green splice edge handles with live ms readout, instant CPU fine-trim (`Apply Trim` or `[`/`]`), committed patch history with Undo (`Ctrl+Z`), Redo (`Ctrl+Shift+Z`), and Draft Discard.
+- **DAW timeline zoom, spectrogram overlay, fine-trim & edit history:** Toggle `[Wave] [Mix] [Spec]` views (`0 Hz .. Nyquist` with `4 kHz` and `12 kHz air` grid lines), zoom up to `64x` (`Zoom Span`, wheel zoom, horizontal pan scrollbar, time ruler), drag green splice edge handles with live ms readout, re-splice on CPU (`Apply Trim` or `[`/`]`), inspect committed `Patch History` with Undo (`Ctrl+Z`), Redo (`Ctrl+Shift+Z`), Draft Discard, and export Markdown patch reports.
+- **Portable project sessions & multi-edit batch scripts:** Save/reload bit-exact `.linepatch.zip` workspaces (audio buffers, transcript, undo history) in the UI or via `linepatch ui session.linepatch.zip`, and run ordered JSON edit lists headless with `linepatch batch input.wav -s edits.json -o out.wav --report report.md`.
 - **Instant A/B & Splice Loop playback:** Synchronized WebAudio dual-buffer player with `Space`/`B` live track flipping, `K` play/pause, `L` tight `Splice (±1.5s)` loop or full slice loop.
 - **Video-safe export:** Exports lossless `.wav`, `.flac`, `.mp3`, or re-muxes `.mp4`/`.mkv` video frames untouched via `ffmpeg -c:v copy`.
 - **Issue #23 shouting detector:** Measures clip RMS, crest factor, and strained upper-mid energy, surfacing an advisory banner when intense yelling approaches upstream AuK intensity limits.
@@ -118,12 +119,13 @@ linepatch patch examples/vocal_demo.wav --span "rearview" --task lyric_edit --re
 linepatch patch examples/content_demo.wav --span "victory" --replace "triumph" --take 2 --seeds 42 119 --start-offset-ms -15 --fade-ms 50 -o fine.wav --json
 ```
 
-Other CLI task examples:
+Other CLI task & batch examples:
 
 ```powershell
 linepatch patch input.wav --span "join us" --task pitch --pitch 2 -o higher.wav
 linepatch patch input.wav --span "Tuesday" --task dereverb -o clean.wav
 linepatch patch podcast.mp4 --span "Tuesday" --replace "Thursday" -o podcast_patched.mp4
+linepatch batch input.wav -s edits.json -o batch_patched.wav --report report.md --project-out session.linepatch.zip
 ```
 
 ## Configuration

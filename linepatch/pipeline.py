@@ -810,6 +810,9 @@ def commit_pending_edit(
                 "before": edit.context.selected_text,
                 "after": active.verification.transcribed_target_text or active.verification.expected_target_text,
                 "candidate_index": active.index,
+                "score": round(float(active.verification.overall_score), 4),
+                "target_wer": round(float(active.verification.target_wer), 4),
+                "lufs_shift": round(float(active.metrics.patch_lufs_after - active.metrics.patch_lufs_before), 2),
             }
         )
         if realign:
