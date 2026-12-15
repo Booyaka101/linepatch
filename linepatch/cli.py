@@ -1,0 +1,213 @@
+"""CLI entrypoint (`linepatch`) for launching the desktop UI, headless surgery, and model setup."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from linepatch import __version__
+from linepatch.exceptions import LinePatchError
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="linepatch",
+        description="LinePatch: local-first spoken-word & sung-lyric audio surgery workbench powered by AuK.",
+    )
+    parser.add_argument("--version", action="version", version=f"linepatch {__version__}")
+
+    sub = parser.add_subparsers(dest="command")
+
+    # UI launcher (`linepatch` or `linepatch ui`)
+    ui_p = sub.add_parser("ui", help="Launch the LinePatch workbench server and UI (default).")
+    ui_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ui_p.add_argument("--port", type=int, default=8450, help="Port number (default: 8450)")
+    ui_p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    ui_p.add_argument("--desktop", action="store_true", help="Open inside native pywebview desktop window")
+
+    # Headless batch/CLI patcher
+    patch_p = sub.add_parser("patch", help="Run headless word/lyric surgery on a local audio/video file.")
+    patch_p.add_argument("input", help="Input .wav, .mp3, .flac, .mp4, or .mkv path")
+    patch_p.add_argument("-o", "--output", required=True, help="Output file (.wav, .flac, .mp3, .mp4, .mkv)")
+    patch_p.add_argument("--span", default=None, help="Target phrase in transcript (e.g. 'Tuesday')")
+    patch_p.add_argument("--occurrence", type=int, default=0, help="0-based match occurrence if phrase repeats")
+    patch_p.add_argument("--start-word", type=int, default=None, help="0-based start word index (alternative to --span)")
+    patch_p.add_argument("--end-word", type=int, default=None, help="0-based end word index (inclusive)")
+    patch_p.add_argument(
+        "--task",
+        default="replace",
+        choices=[
+            "replace",
+            "insert_before",
+            "insert_after",
+            "remove",
+            "lyric_edit",
+            "pitch",
+            "speed",
+            "volume",
+            "remove_nonverbal",
+            "dereverb",
+            "denoise",
+            "enhance",
+        ],
+        help="Surgery task to execute",
+    )
+    patch_p.add_argument("--replace", dest="new_text", default=None, help="Replacement or inserted text")
+    patch_p.add_argument("--new-text", dest="new_text_alt", default=None, help="Alias for --replace")
+    patch_p.add_argument("--anchor", default=None, help="Anchor word/phrase for insert/remove tasks")
+    patch_p.add_argument("--remove-side", choices=["before", "after"], default=None, help="Side relative to --anchor")
+    patch_p.add_argument("--pitch", type=int, default=None, help="Pitch shift (+/-1..3 semitones)")
+    patch_p.add_argument("--speed", type=float, default=None, help="Speed multiplier (0.5, 0.75, 1.25, 1.5, 2.0)")
+    patch_p.add_argument("--volume", type=int, default=None, help="Volume delta (+/-5, 10, 15 dB)")
+    patch_p.add_argument("--nonverbal", default="breaths", help="Nonverbal target to remove (breaths, coughs, laughs)")
+    patch_p.add_argument("--vocal-mode", action="store_true", help="Isolate vocals and remix with original accompaniment")
+    patch_p.add_argument("--model", choices=["flash", "base"], default="flash", help="AuK model variant")
+    patch_p.add_argument("--takes", type=int, default=2, help="Number of candidate seeds to generate & rank")
+    patch_p.add_argument(
+        "--natural-duration",
+        action="store_true",
+        help="Allow output duration to ripple instead of preserving exact original timeline duration",
+    )
+    patch_p.add_argument("--fade-ms", type=float, default=35.0, help="Equal-power crossfade duration in ms")
+    patch_p.add_argument("--whisper-model", default="small", help="faster-whisper model size (tiny/small/large-v3)")
+    patch_p.add_argument("--whisperx", action="store_true", help="Refine timestamps with optional whisperx")
+    patch_p.add_argument("--auto-download", action="store_true", help="Download missing AuK/Qwen weights automatically")
+    patch_p.add_argument("--json", action="store_true", help="Print structured JSON summary")
+
+    # Model downloader
+    dl_p = sub.add_parser("download", help="Download tencent/AuK-Flash (or AuK Base) and Qwen2.5-Omni-3B.")
+    dl_p.add_argument("--variant", choices=["flash", "base"], default="flash", help="AuK variant to cache")
+    dl_p.add_argument("--include-base", action="store_true", help="Also download AuK Base alongside Flash")
+
+    # Diagnostics
+    sub.add_parser("doctor", help="Check GPU, VRAM, ffmpeg, cached weights, and package health.")
+    return parser
+
+
+def _cmd_patch(args: argparse.Namespace) -> int:
+    from linepatch.pipeline import execute_edit, export_session_audio, load_project, resolve_span_indices
+
+    new_text = args.new_text if args.new_text is not None else args.new_text_alt
+    session = load_project(
+        args.input,
+        whisper_model=args.whisper_model,
+        use_whisperx=args.whisperx,
+    )
+    s_word, e_word = resolve_span_indices(
+        session,
+        phrase=args.span,
+        occurrence=args.occurrence,
+        start_word=args.start_word,
+        end_word=args.end_word,
+    )
+    record = execute_edit(
+        session,
+        start_word_idx=s_word,
+        end_word_idx=e_word,
+        task=args.task,
+        new_text=new_text,
+        anchor=args.anchor,
+        remove_side=args.remove_side,
+        pitch_semitones=args.pitch,
+        speed_factor=args.speed,
+        volume_db=args.volume,
+        nonverbal_target=args.nonverbal,
+        vocal_mode=args.vocal_mode,
+        model_variant=args.model,
+        num_takes=args.takes,
+        preserve_duration=not args.natural_duration,
+        fade_ms=args.fade_ms,
+        whisper_model=args.whisper_model,
+        use_whisperx=args.whisperx,
+        auto_download=args.auto_download,
+    )
+    out_path = export_session_audio(session, args.output)
+    payload = {
+        "output": str(out_path),
+        "media_info": session.media_info.to_dict(),
+        "edit": record.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        best = record.active_candidate
+        print(f"Patched '{record.context.selected_text}' -> '{best.verification.transcribed_target_text}'")
+        print(f"Instruction: {record.instruction}")
+        print(
+            f"Slice: [{record.context.slice_start:.2f}s - {record.context.slice_end:.2f}s] "
+            f"({record.context.slice_duration:.2f}s <= 24s)"
+        )
+        print(
+            f"Winner: Take #{best.index + 1} (seed={best.seed}, score={best.verification.overall_score:.3f}, "
+            f"target_WER={best.verification.target_wer:.2f}, LUFS={best.metrics.patch_lufs_after:.1f})"
+        )
+        if record.intensity.shouting_advisory:
+            print(f"ADVISORY: {record.intensity.advisory_message}")
+        print(f"Saved: {out_path}")
+    return 0
+
+
+def _cmd_doctor() -> int:
+    from linepatch.media import find_ffmpeg_tools
+    from linepatch.models import inspect_cached_models, inspect_gpu
+
+    ffmpeg_ok = True
+    ffmpeg_err = None
+    try:
+        ffmpeg_bin, ffprobe_bin = find_ffmpeg_tools()
+        ffmpeg_info = {"ok": True, "ffmpeg": ffmpeg_bin, "ffprobe": ffprobe_bin}
+    except LinePatchError as exc:
+        ffmpeg_ok = False
+        ffmpeg_err = str(exc)
+        ffmpeg_info = {"ok": False, "error": ffmpeg_err}
+
+    report = {
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "gpu": inspect_gpu(),
+        "models": inspect_cached_models(),
+        "ffmpeg": ffmpeg_info,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if ffmpeg_ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command in {None, "ui"}:
+            from linepatch.server import serve_workbench
+
+            host = getattr(args, "host", "127.0.0.1")
+            port = getattr(args, "port", 8450)
+            no_browser = getattr(args, "no_browser", False)
+            desktop = getattr(args, "desktop", False)
+            serve_workbench(host=host, port=port, open_browser=not no_browser, desktop_window=desktop)
+            return 0
+        if args.command == "patch":
+            return _cmd_patch(args)
+        if args.command == "download":
+            from linepatch.models import download_models
+
+            paths = download_models(variant=args.variant, include_base=args.include_base)
+            print(json.dumps({"downloaded": paths}, indent=2))
+            return 0
+        if args.command == "doctor":
+            return _cmd_doctor()
+    except LinePatchError as exc:
+        print(f"Error [{exc.code}]: {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"Hint: {exc.hint}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

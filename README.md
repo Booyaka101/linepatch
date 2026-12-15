@@ -1,0 +1,141 @@
+# LinePatch
+
+Local spoken-word and sung-lyric audio surgery workbench for Windows 11 and NVIDIA RTX 4090 GPUs, powered by [Tencent-Hunyuan/AuK](https://github.com/Tencent-Hunyuan/AuK) and `Qwen/Qwen2.5-Omni-3B`.
+
+![LinePatch Patched Workbench](docs/workbench_patched.png)
+
+## What It Solves
+
+Fixing a mispronounced name, changing a date, or rewriting a sung lyric in a finished recording normally means re-recording or regenerating the whole file and throwing away the original stereo room tone and timing.
+
+LinePatch aligns every word with `faster-whisper`, isolates a silence-padded window up to 24 seconds around your selection, runs `AuK-Flash` with `cpu_offload=True` (~16.8 GiB peak VRAM instead of ~25 GiB OOM on a 24 GB RTX 4090), ranks two candidate takes by round-trip transcription, matches LUFS loudness and 24 kHz to source spectral tilt, and crossfades only the edited span back into the untouched stereo or video-muxed file.
+
+## Features
+
+- **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo). Click any word or Shift-click a 1-10 word span.
+- **Pause-bounded `<=24s` slicer:** Automatically snaps context edges to inter-word silence valleys, and enforces phrase-split suggestions when a selected span exceeds 24 seconds.
+- **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `De-reverb`, `Denoise`, and `Enhance speech`.
+- **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
+- **Two-take round-trip verification:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, and ranks candidates by target-span WER and context preservation.
+- **Bit-exact stereo preservation:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt and LUFS/RMS matching, performs a 35 ms equal-power raised-cosine crossfade, absorbs word-length deltas in adjacent pause silence to keep timeline duration exact, and leaves samples outside the edit window bit-exact.
+- **Instant Spacebar A/B playback:** Synchronized WebAudio dual-buffer player flips live between Original (A) and Patched (B).
+- **Video-safe export:** Exports lossless `.wav`, `.flac`, `.mp3`, or re-muxes `.mp4`/`.mkv` video frames untouched via `ffmpeg -c:v copy`.
+- **Issue #23 shouting detector:** Measures clip RMS, crest factor, and strained upper-mid energy, surfacing an advisory banner when intense yelling approaches upstream AuK intensity limits.
+
+## Installation
+
+### Prerequisites
+
+- Windows 11 (or Linux) with Python 3.10+ (3.11 recommended)
+- NVIDIA GPU with >= 17 GiB free VRAM (tested on RTX 4090 24 GB) and CUDA drivers
+- `ffmpeg` and `ffprobe` on `PATH` (for example `winget install Gyan.FFmpeg`)
+
+### Install
+
+Install the CUDA PyTorch 2.7 ABI line first so `AuK` and `torchaudio` stay matched, then install `linepatch` and upstream `auk`:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+pip install torch==2.7.1 torchaudio==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+pip install linepatch
+pip install --no-deps git+https://github.com/Tencent-Hunyuan/AuK.git
+```
+
+Optional extras:
+
+```powershell
+pip install "linepatch[vocals]"   # BS-RoFormer / MDX stem separation for Vocal Mode
+pip install "linepatch[desktop]"  # Native pywebview desktop window
+pip install "linepatch[whisperx]" # Optional WhisperX forced alignment
+```
+
+To install from source for local development (including building the bundled React UI):
+
+```powershell
+git clone https://github.com/Booyaka101/linepatch.git
+cd linepatch
+cd frontend ; npm install ; npm run build ; cd ..
+pip install -e ".[dev]" --no-deps
+```
+
+### Download Weights
+
+`AuK-Flash` (MIT) and the mandatory `Qwen/Qwen2.5-Omni-3B` condition encoder (Qwen Research License) download from HuggingFace Hub into `HF_HOME`:
+
+```powershell
+linepatch download --variant flash
+# Optional higher-quality 32-step base model:
+linepatch download --variant base --include-base
+```
+
+Check your environment anytime:
+
+```powershell
+linepatch doctor
+```
+
+## Usage
+
+### Desktop / Browser Workbench
+
+```powershell
+linepatch
+# Or specify port / native window:
+linepatch ui --port 8450
+linepatch ui --desktop
+```
+
+1. Click **Load Media** and open a local `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv`.
+2. Click a word or Shift-click a 1-10 word span in the transcript.
+3. Choose an operation (`Replace`, `Rewrite Lyrics`, `Pitch`, `De-reverb`, etc.) and click **Patch Selected Span (2 Takes)**.
+4. Press `Space` during playback to flip live between **A · Original** and **B · Patched**, select the winning take, commit, and click **Export**.
+
+### Headless CLI (`linepatch patch`)
+
+Replace a spoken word in a local file and inspect JSON metrics:
+
+```powershell
+linepatch patch examples/content_demo.wav --span "victory" --replace "triumph" -o content_patched.wav --json
+```
+
+Observed output on an RTX 4090 (`40000 Hz`, 2ch stereo, `7.014s`):
+
+```text
+Patched 'victory' -> 'triumph'
+Instruction: Replace 'victory' with 'triumph'.
+Slice: [0.00s - 6.93s] (6.93s <= 24s)
+Winner: Take #1 (seed=42, score=1.000, target_WER=0.00, LUFS=-35.0)
+Saved: content_patched.wav
+```
+
+Vocal Mode lyric surgery on a singing recording:
+
+```powershell
+linepatch patch examples/vocal_demo.wav --span "rearview" --task lyric_edit --replace "like you" -o vocal_patched.wav
+```
+
+Other CLI task examples:
+
+```powershell
+linepatch patch input.wav --span "join us" --task pitch --pitch 2 -o higher.wav
+linepatch patch input.wav --span "Tuesday" --task dereverb -o clean.wav
+linepatch patch podcast.mp4 --span "Tuesday" --replace "Thursday" -o podcast_patched.mp4
+```
+
+## Configuration
+
+- `HF_HOME`: HuggingFace cache location for `tencent/AuK-Flash`, `tencent/AuK`, and `Qwen/Qwen2.5-Omni-3B` (defaults to `~/.cache/huggingface`, or `D:\hf-cache` if already set in your environment).
+- `LINEPATCH_MODELS_DIR`: Optional directory overriding HuggingFace hub cache layout when storing snapshots in custom local folders.
+
+## Limitations & Licensing
+
+- **License boundary:** LinePatch source code and `Tencent-Hunyuan/AuK` / `AuK-Flash` weights are MIT licensed. However, `AuK` requires `Qwen/Qwen2.5-Omni-3B` as a frozen condition encoder, which is licensed under the **Qwen Research License** (non-commercial personal and research use only unless you hold a separate commercial license from Alibaba Cloud).
+- **24-second slice cap:** Single edits operate within a `<=24s` silence-padded window. Longer selections must be split at suggested pauses.
+- **24 kHz model core:** AuK generates 24 kHz mono latents. LinePatch applies spectral tilt compensation and LUFS matching when splicing back into 44.1/48 kHz stereo recordings, though extreme acoustic differences can still be audible under critical studio monitoring.
+- **Shouting / screaming vocals (AuK Issue #23):** Both `AuK` and `AuK-Flash` flatten extreme shouting intensity and pitch elevation. LinePatch flags high-crest strained clips with an advisory banner so you can verify A/B output.
+
+## First Distribution Step
+
+Tag `v1.0.0` on GitHub Releases and publish the pure-Python wheel (`twine upload dist/*`) to PyPI so users can install with `pip install linepatch` and test `linepatch patch` in under five minutes.

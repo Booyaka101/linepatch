@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Frontend build
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local model checkpoints & scratch artifacts
+ckpts/
+models/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.wav
+*.mp3
+*.flac
+*.mp4
+*.mkv
+!tests/fixtures/*
+!examples/*
+.env
+*.log
+PROGRESS.md

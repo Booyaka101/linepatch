@@ -1,0 +1,370 @@
+"""FastAPI REST server and static React workbench host."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from linepatch import __version__
+from linepatch.auk_bridge import EditTask
+from linepatch.exceptions import LinePatchError
+from linepatch.media import encode_wav_bytes, find_ffmpeg_tools
+from linepatch.models import (
+    ModelVariant,
+    get_download_state,
+    inspect_cached_models,
+    inspect_gpu,
+    start_background_download,
+)
+from linepatch.pipeline import (
+    ProjectStore,
+    commit_pending_edit,
+    execute_edit,
+    export_session_audio,
+    load_project,
+    preview_edit_plan,
+    select_candidate,
+    undo_last_commit,
+)
+
+
+logger = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class LoadPathRequest(BaseModel):
+    path: str
+    whisper_model: str = "small"
+    whisper_device: str = "auto"
+    language: str | None = None
+    use_whisperx: bool = False
+
+
+class EditRequest(BaseModel):
+    project_id: str
+    start_word_idx: int = Field(ge=0)
+    end_word_idx: int = Field(ge=0)
+    task: EditTask
+    new_text: str | None = None
+    anchor: str | None = None
+    remove_side: str | None = None
+    pitch_semitones: int | None = None
+    speed_factor: float | None = None
+    volume_db: int | None = None
+    nonverbal_target: str | None = None
+    vocal_mode: bool = False
+    model_variant: ModelVariant = "flash"
+    num_takes: int = Field(default=2, ge=1, le=4)
+    preserve_duration: bool = True
+    fade_ms: float = Field(default=35.0, ge=5.0, le=200.0)
+    whisper_model: str = "small"
+    use_whisperx: bool = False
+
+
+class AuditionRequest(BaseModel):
+    project_id: str
+    candidate_index: int = Field(ge=0)
+
+
+class CommitRequest(BaseModel):
+    project_id: str
+    realign: bool = False
+
+
+class ExportRequest(BaseModel):
+    project_id: str
+    output_path: str | None = None
+    format: Literal["wav", "flac", "mp3", "mp4", "mkv"] = "wav"
+
+
+class DownloadRequest(BaseModel):
+    variant: ModelVariant = "flash"
+    include_base: bool = False
+
+
+def _edit_request_kwargs(req: EditRequest) -> dict[str, Any]:
+    return {
+        "start_word_idx": req.start_word_idx,
+        "end_word_idx": req.end_word_idx,
+        "task": req.task,
+        "new_text": req.new_text,
+        "anchor": req.anchor,
+        "remove_side": req.remove_side,
+        "pitch_semitones": req.pitch_semitones,
+        "speed_factor": req.speed_factor,
+        "volume_db": req.volume_db,
+        "nonverbal_target": req.nonverbal_target,
+    }
+
+
+def create_app(store: ProjectStore | None = None) -> FastAPI:
+    app = FastAPI(title="LinePatch", version=__version__)
+    app.state.store = store or ProjectStore()
+    app.state.temp_uploads = []
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(LinePatchError)
+    async def _linepatch_exc_handler(_req: Request, exc: LinePatchError):
+        return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+
+    @app.exception_handler(KeyError)
+    async def _key_exc_handler(_req: Request, exc: KeyError):
+        return JSONResponse(status_code=404, content={"error": str(exc), "code": "not_found"})
+
+    @app.exception_handler(ValueError)
+    async def _value_exc_handler(_req: Request, exc: ValueError):
+        return JSONResponse(status_code=400, content={"error": str(exc), "code": "invalid_input"})
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        ffmpeg_ok = True
+        ffmpeg_msg = "ok"
+        try:
+            find_ffmpeg_tools()
+        except LinePatchError as exc:
+            ffmpeg_ok = False
+            ffmpeg_msg = str(exc)
+
+        return {
+            "version": __version__,
+            "gpu": inspect_gpu(),
+            "models": inspect_cached_models(),
+            "download": get_download_state(),
+            "ffmpeg_ok": ffmpeg_ok,
+            "ffmpeg_message": ffmpeg_msg,
+        }
+
+    @app.post("/api/models/download")
+    def models_download(req: DownloadRequest) -> dict[str, Any]:
+        return start_background_download(variant=req.variant, include_base=req.include_base)
+
+    @app.get("/api/models/status")
+    def models_status() -> dict[str, Any]:
+        return {"models": inspect_cached_models(), "download": get_download_state()}
+
+    @app.post("/api/load")
+    def load_from_path(req: LoadPathRequest) -> dict[str, Any]:
+        session = load_project(
+            req.path,
+            whisper_model=req.whisper_model,
+            whisper_device=req.whisper_device,
+            language=req.language,
+            use_whisperx=req.use_whisperx,
+        )
+        app.state.store.create_session(session)
+        return session.to_load_payload()
+
+    @app.post("/api/load-upload")
+    async def load_from_upload(
+        file: UploadFile = File(...),
+        whisper_model: str = Form("small"),
+        whisper_device: str = Form("auto"),
+        language: str | None = Form(None),
+        use_whisperx: bool = Form(False),
+    ) -> dict[str, Any]:
+        filename = Path(file.filename or "upload.wav").name
+        suffix = Path(filename).suffix or ".wav"
+        with tempfile.NamedTemporaryFile(prefix="linepatch_up_", suffix=suffix, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            while chunk := await file.read(1024 * 1024):
+                tmp.write(chunk)
+        app.state.temp_uploads.append(tmp_path)
+        session = load_project(
+            tmp_path,
+            whisper_model=whisper_model,
+            whisper_device=whisper_device,
+            language=language or None,
+            use_whisperx=use_whisperx,
+        )
+        app.state.store.create_session(session)
+        return session.to_load_payload()
+
+    @app.post("/api/preview-slice")
+    def preview_slice(req: EditRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        return preview_edit_plan(session, **_edit_request_kwargs(req))
+
+    @app.post("/api/edit")
+    def run_edit(req: EditRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        record = execute_edit(
+            session,
+            **_edit_request_kwargs(req),
+            vocal_mode=req.vocal_mode,
+            model_variant=req.model_variant,
+            num_takes=req.num_takes,
+            preserve_duration=req.preserve_duration,
+            fade_ms=req.fade_ms,
+            whisper_model=req.whisper_model,
+            use_whisperx=req.use_whisperx,
+        )
+        return {
+            "edit": record.to_dict(),
+            "patched_peaks": record.active_candidate.peaks,
+        }
+
+    @app.post("/api/audition")
+    def audition(req: AuditionRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        record = select_candidate(session, req.candidate_index)
+        return {
+            "edit": record.to_dict(),
+            "patched_peaks": record.active_candidate.peaks,
+        }
+
+    @app.post("/api/commit")
+    def commit(req: CommitRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        return commit_pending_edit(session, realign=req.realign)
+
+    @app.post("/api/undo/{project_id}")
+    def undo(project_id: str) -> dict[str, Any]:
+        session = app.state.store.get(project_id)
+        return undo_last_commit(session)
+
+    @app.get("/api/audio/{project_id}/{variant}")
+    def stream_audio(project_id: str, variant: str, request: Request):
+        session = app.state.store.get(project_id)
+        if variant == "original":
+            audio = session.original_audio
+        elif variant == "working":
+            audio = session.working_audio
+        elif variant == "patched":
+            audio = session.active_patched_audio
+        elif variant.startswith("candidate-"):
+            idx = int(variant.split("-", 1)[1])
+            if session.current_edit is None:
+                raise HTTPException(status_code=404, detail="No active edit candidates.")
+            cand = next((c for c in session.current_edit.candidates if c.index == idx), None)
+            if cand is None:
+                raise HTTPException(status_code=404, detail=f"Candidate {idx} not found.")
+            audio = cand.patched_audio
+        else:
+            raise HTTPException(status_code=400, detail=f"Unknown audio variant '{variant}'.")
+
+        wav_bytes = encode_wav_bytes(audio, session.sample_rate, subtype="PCM_16")
+        total_len = len(wav_bytes)
+        range_header = request.headers.get("range")
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header.split("=", 1)[1].split(",")[0].strip()
+            start_s, end_s = spec.split("-", 1)
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else total_len - 1
+            start = max(0, min(start, total_len - 1))
+            end = max(start, min(end, total_len - 1))
+            chunk = wav_bytes[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type="audio/wav",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{total_len}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(chunk)),
+                },
+            )
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Accept-Ranges": "bytes", "Content-Length": str(total_len)},
+        )
+
+    @app.post("/api/export")
+    def export_audio(req: ExportRequest):
+        session = app.state.store.get(req.project_id)
+        if req.output_path:
+            out_path = export_session_audio(session, req.output_path)
+            return {
+                "exported_path": str(out_path),
+                "size_bytes": out_path.stat().st_size,
+                "format": out_path.suffix.lstrip("."),
+            }
+
+        stem = Path(session.media_info.filename).stem
+        ext = f".{req.format}"
+        with tempfile.NamedTemporaryFile(prefix=f"{stem}_patched_", suffix=ext, delete=False) as tmp:
+            tmp_out = Path(tmp.name)
+        export_session_audio(session, tmp_out)
+        return FileResponse(
+            path=str(tmp_out),
+            filename=f"{stem}_patched{ext}",
+            media_type="application/octet-stream",
+        )
+
+    if STATIC_DIR.is_dir() and (STATIC_DIR / "index.html").is_file():
+        assets_dir = STATIC_DIR / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API route not found.")
+            candidate = STATIC_DIR / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(STATIC_DIR / "index.html"))
+
+    return app
+
+
+def _install_windows_loop_noise_filter() -> None:
+    """Suppress Windows ProactorEventLoop ConnectionResetError tracebacks on cancelled range seeks."""
+    if sys.platform != "win32":
+        return
+    try:
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    except Exception:
+        pass
+
+
+def serve_workbench(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8450,
+    open_browser: bool = True,
+    desktop_window: bool = False,
+) -> None:
+    """Start the FastAPI workbench server and open the browser or pywebview window."""
+    import threading
+    import webbrowser
+    import uvicorn
+
+    _install_windows_loop_noise_filter()
+    url = f"http://{host}:{port}"
+    app = create_app()
+
+    if desktop_window:
+        try:
+            import webview
+
+            def _run_server():
+                uvicorn.run(app, host=host, port=port, log_level="info")
+
+            threading.Thread(target=_run_server, daemon=True).start()
+            webview.create_window("LinePatch Audio Surgery Workbench", url, width=1400, height=900)
+            webview.start()
+            return
+        except ImportError:
+            logger.warning("pywebview not installed; falling back to default browser.")
+
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+
+    uvicorn.run(app, host=host, port=port, log_level="info")
