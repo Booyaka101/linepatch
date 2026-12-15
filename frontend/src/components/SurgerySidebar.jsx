@@ -11,6 +11,7 @@ const TASKS = [
   { id: 'speed', label: 'Speed' },
   { id: 'volume', label: 'Volume (dB)' },
   { id: 'remove_nonverbal', label: 'Remove Breaths' },
+  { id: 'add_nonverbal', label: 'Add Nonverbal' },
   { id: 'dereverb', label: 'De-reverb' },
   { id: 'denoise', label: 'Denoise' },
   { id: 'enhance', label: 'Enhance Speech' },
@@ -24,6 +25,8 @@ export default function SurgerySidebar({
   onNewTextChange,
   anchor,
   onAnchorChange,
+  removeSide,
+  onRemoveSideChange,
   pitchSemitones,
   onPitchChange,
   speedFactor,
@@ -38,6 +41,15 @@ export default function SurgerySidebar({
   onModelVariantChange,
   preserveDuration,
   onPreserveDurationChange,
+  trimStartMs,
+  onTrimStartChange,
+  trimEndMs,
+  onTrimEndChange,
+  fadeMs,
+  onFadeMsChange,
+  eqStrength,
+  onEqStrengthChange,
+  onApplyResplice,
   preview,
   previewError,
   busy,
@@ -49,7 +61,7 @@ export default function SurgerySidebar({
   undoDepth,
 }) {
   const needsNewText = ['replace', 'insert_before', 'insert_after', 'lyric_edit'].includes(task);
-  const needsAnchor = ['insert_before', 'insert_after'].includes(task);
+  const needsAnchor = ['insert_before', 'insert_after', 'add_nonverbal'].includes(task);
 
   return (
     <aside className="panel" aria-labelledby="surgery-heading">
@@ -160,21 +172,37 @@ export default function SurgerySidebar({
         </div>
       )}
 
-      {task === 'remove_nonverbal' && (
+      {(task === 'remove_nonverbal' || task === 'add_nonverbal') && (
         <div className="field-group">
-          <label htmlFor="nonverbal-select" className="field-label">Nonverbal Sound to Remove</label>
+          <label htmlFor="nonverbal-select" className="field-label">
+            {task === 'add_nonverbal' ? 'Nonverbal Sound to Insert' : 'Nonverbal Sound to Remove'}
+          </label>
           <select
             id="nonverbal-select"
             className="select"
             value={nonverbalTarget}
             onChange={(e) => onNonverbalChange(e.target.value)}
           >
-            <option value="breaths">Breaths</option>
-            <option value="coughs">Coughs</option>
-            <option value="laughs">Laughs</option>
+            <option value={task === 'add_nonverbal' ? 'breath' : 'breaths'}>Breath(s)</option>
+            <option value={task === 'add_nonverbal' ? 'cough' : 'coughs'}>Cough(s)</option>
+            <option value={task === 'add_nonverbal' ? 'laugh' : 'laughs'}>Laugh(s)</option>
+            <option value={task === 'add_nonverbal' ? 'sigh' : 'sighs'}>Sigh(s)</option>
             <option value="humming">Humming</option>
-            <option value="sighs">Sighs</option>
           </select>
+          {task === 'add_nonverbal' && (
+            <div style={{ marginTop: 6 }}>
+              <label htmlFor="nonverbal-side" className="field-label">Placement</label>
+              <select
+                id="nonverbal-side"
+                className="select"
+                value={removeSide}
+                onChange={(e) => onRemoveSideChange(e.target.value)}
+              >
+                <option value="before">Before selected word</option>
+                <option value="after">After selected word</option>
+              </select>
+            </div>
+          )}
         </div>
       )}
 
@@ -274,7 +302,7 @@ export default function SurgerySidebar({
                   ASR heard: <strong style={{ color: 'var(--text-primary)' }}>&ldquo;{v.transcribed_target_text || v.transcribed_text}&rdquo;</strong>
                 </div>
                 <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginBottom: 8 }}>
-                  target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}) · Δ {m.duration_delta_samples} samp
+                  target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}) · Δ {m.duration_delta_samples} samp{m.hf_air_applied ? ' · +HF air' : ''}
                 </div>
                 <button
                   type="button"
@@ -288,6 +316,69 @@ export default function SurgerySidebar({
               </div>
             );
           })}
+
+          <div className="candidate-card" style={{ marginTop: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <strong style={{ fontSize: '0.8rem' }}>Fine-Trim &amp; Crossfade (Instant CPU)</strong>
+              <button type="button" className="btn" onClick={onApplyResplice} disabled={busy}>
+                Apply Trim
+              </button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div>
+                <label htmlFor="trim-start-range" className="field-label mono">Start {trimStartMs} ms</label>
+                <input
+                  id="trim-start-range"
+                  type="range"
+                  min="-80"
+                  max="80"
+                  step="5"
+                  value={trimStartMs}
+                  onChange={(e) => onTrimStartChange(Number(e.target.value))}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div>
+                <label htmlFor="trim-end-range" className="field-label mono">End {trimEndMs} ms</label>
+                <input
+                  id="trim-end-range"
+                  type="range"
+                  min="-80"
+                  max="80"
+                  step="5"
+                  value={trimEndMs}
+                  onChange={(e) => onTrimEndChange(Number(e.target.value))}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div>
+                <label htmlFor="fade-ms-range" className="field-label mono">Fade {fadeMs} ms</label>
+                <input
+                  id="fade-ms-range"
+                  type="range"
+                  min="10"
+                  max="100"
+                  step="5"
+                  value={fadeMs}
+                  onChange={(e) => onFadeMsChange(Number(e.target.value))}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div>
+                <label htmlFor="eq-strength-range" className="field-label mono">Air EQ {Math.round(eqStrength * 100)}%</label>
+                <input
+                  id="eq-strength-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={eqStrength}
+                  onChange={(e) => onEqStrengthChange(Number(e.target.value))}
+                  style={{ width: '100%' }}
+                />
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </aside>

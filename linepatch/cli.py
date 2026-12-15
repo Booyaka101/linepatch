@@ -47,6 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "speed",
             "volume",
             "remove_nonverbal",
+            "add_nonverbal",
             "dereverb",
             "denoise",
             "enhance",
@@ -60,7 +61,8 @@ def _build_parser() -> argparse.ArgumentParser:
     patch_p.add_argument("--pitch", type=int, default=None, help="Pitch shift (+/-1..3 semitones)")
     patch_p.add_argument("--speed", type=float, default=None, help="Speed multiplier (0.5, 0.75, 1.25, 1.5, 2.0)")
     patch_p.add_argument("--volume", type=int, default=None, help="Volume delta (+/-5, 10, 15 dB)")
-    patch_p.add_argument("--nonverbal", default="breaths", help="Nonverbal target to remove (breaths, coughs, laughs)")
+    patch_p.add_argument("--nonverbal", default="breaths", help="Nonverbal sound (breaths, coughs, laughs, sigh)")
+    patch_p.add_argument("--split-long", action="store_true", help="Auto-split spans >24s at pauses and patch sequentially")
     patch_p.add_argument("--vocal-mode", action="store_true", help="Isolate vocals and remix with original accompaniment")
     patch_p.add_argument("--model", choices=["flash", "base"], default="flash", help="AuK model variant")
     patch_p.add_argument("--takes", type=int, default=2, help="Number of candidate seeds to generate & rank")
@@ -86,7 +88,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_patch(args: argparse.Namespace) -> int:
-    from linepatch.pipeline import execute_edit, export_session_audio, load_project, resolve_span_indices
+    from linepatch.pipeline import (
+        execute_batch_split_edit,
+        execute_edit,
+        export_session_audio,
+        load_project,
+        resolve_span_indices,
+    )
 
     new_text = args.new_text if args.new_text is not None else args.new_text_alt
     session = load_project(
@@ -101,8 +109,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         start_word=args.start_word,
         end_word=args.end_word,
     )
-    record = execute_edit(
-        session,
+    shared_kwargs = dict(
         start_word_idx=s_word,
         end_word_idx=e_word,
         task=args.task,
@@ -122,6 +129,17 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         use_whisperx=args.whisperx,
         auto_download=args.auto_download,
     )
+    if args.split_long:
+        batch_payload = execute_batch_split_edit(session, **shared_kwargs)
+        out_path = export_session_audio(session, args.output)
+        payload = {"output": str(out_path), "batch_splits": batch_payload["batch_splits"], "media_info": session.media_info.to_dict()}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Batch-patched {len(batch_payload['batch_splits'])} pause-bounded chunks -> {out_path}")
+        return 0
+
+    record = execute_edit(session, **shared_kwargs)
     out_path = export_session_audio(session, args.output)
     payload = {
         "output": str(out_path),

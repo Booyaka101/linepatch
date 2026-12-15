@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import tempfile
@@ -352,7 +353,13 @@ def get_auk_engine(
 
     assert_cuda_and_vram()
     paths = resolve_model_paths(variant=variant, auto_download=auto_download)
-    logger.info("Loading AuK (%s) with cpu_offload=True and attn_backend=torch...", variant)
+    init_params = inspect.signature(AukInfer.__init__).parameters
+    extra_kwargs: dict[str, Any] = {}
+    if variant == "base" and "sequential_offload" in init_params:
+        extra_kwargs["sequential_offload"] = True
+        logger.info("Loading AuK (base) with cpu_offload=True, sequential_offload=True, and attn_backend=torch...")
+    else:
+        logger.info("Loading AuK (%s) with cpu_offload=True and attn_backend=torch...", variant)
     engine = AukInfer(
         config_path=str(paths.config_path),
         ckpt_path=str(paths.ckpt_path),
@@ -360,6 +367,7 @@ def get_auk_engine(
         dtype=dtype,
         qwen_path=str(paths.qwen_dir),
         cpu_offload=True,
+        **extra_kwargs,
     )
     _ENGINE_CACHE[key] = engine
     return engine

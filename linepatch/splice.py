@@ -33,9 +33,12 @@ class SpliceMetrics:
     patch_lufs_after: float
     gain_applied_db: float
     eq_applied: bool
+    hf_air_applied: bool
     duration_delta_samples: int
     absorbed_in_pause_samples: int
     time_fit_ratio: float
+    start_offset_ms: float = 0.0
+    end_offset_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -64,6 +67,64 @@ def measure_lufs_and_rms(audio: np.ndarray, sr: int) -> tuple[float, float]:
     return lufs, rms_db
 
 
+def _synthesize_hf_air(
+    patch_mono: np.ndarray,
+    ref_mono: np.ndarray,
+    freqs: np.ndarray,
+    psd_ref: np.ndarray,
+    sr: int,
+    *,
+    strength: float = 0.65,
+) -> tuple[np.ndarray, bool]:
+    """Extend 12-19.5 kHz studio air from 6-11 kHz sibilant harmonics when ref has >12 kHz energy."""
+    nyquist = sr * 0.5
+    hf_lo = 11800.0
+    hf_hi = min(19500.0, nyquist * 0.92)
+    if sr < 32000 or hf_hi - hf_lo < 1500.0 or len(patch_mono) < 512:
+        return patch_mono, False
+
+    mid_mask = (freqs >= 3000.0) & (freqs <= 9000.0)
+    hf_mask = (freqs >= hf_lo) & (freqs <= hf_hi)
+    if not np.any(mid_mask) or not np.any(hf_mask):
+        return patch_mono, False
+
+    ref_mid_e = float(np.mean(psd_ref[mid_mask]))
+    ref_hf_e = float(np.mean(psd_ref[hf_mask]))
+    ratio = ref_hf_e / max(ref_mid_e, 1e-12)
+    # Skip air synthesis if source itself is narrowband / low-passed (< -45 dB above 12 kHz).
+    if ratio < 3e-5:
+        return patch_mono, False
+
+    src_band = firwin2(
+        129,
+        [0.0, 5200.0 / nyquist, 5800.0 / nyquist, 10800.0 / nyquist, 11500.0 / nyquist, 1.0],
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+    )
+    upper_mid = oaconvolve(patch_mono.astype(np.float64), src_band, mode="same")
+    # Half-wave / soft harmonic nonlinearities generate 2nd harmonics into 12-20 kHz.
+    harmonics = np.abs(upper_mid) - np.mean(np.abs(upper_mid))
+    air_bp = firwin2(
+        129,
+        [0.0, (hf_lo - 600.0) / nyquist, hf_lo / nyquist, hf_hi / nyquist, min(0.99, (hf_hi + 600.0) / nyquist), 1.0],
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+    )
+    air_sig = oaconvolve(harmonics, air_bp, mode="same")
+    air_rms = float(np.sqrt(np.mean(np.square(air_sig))))
+    if air_rms < 1e-8:
+        return patch_mono, False
+
+    # Target HF RMS calibrated conservatively from reference HF/mid spectral energy ratio.
+    mid_bp = firwin2(
+        129,
+        [0.0, 2700.0 / nyquist, 3000.0 / nyquist, 9000.0 / nyquist, 9500.0 / nyquist, 1.0],
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+    )
+    pat_mid_rms = float(np.sqrt(np.mean(np.square(oaconvolve(patch_mono.astype(np.float64), mid_bp, mode="same")))))
+    target_air_rms = pat_mid_rms * float(np.sqrt(ratio)) * min(1.0, max(0.0, strength))
+    scale = min(0.35, target_air_rms / air_rms)
+    return np.ascontiguousarray(patch_mono.astype(np.float64) + air_sig * scale, dtype=np.float32), True
+
+
 def apply_spectral_air_match(
     patch: np.ndarray,
     ref_context: np.ndarray,
@@ -71,17 +132,17 @@ def apply_spectral_air_match(
     *,
     strength: float = 0.65,
     max_boost_db: float = 5.5,
-) -> tuple[np.ndarray, bool]:
-    """Match vocal spectral tilt/air (300 Hz - 11.5 kHz) using a linear-phase FIR EQ."""
-    if patch.size < 512 or ref_context.size < 512 or sr < 8000:
-        return np.ascontiguousarray(patch, dtype=np.float32), False
+) -> tuple[np.ndarray, bool, bool]:
+    """Match vocal spectral tilt (300 Hz - 11.5 kHz) and optional 12-19.5 kHz studio air."""
+    if patch.size < 512 or ref_context.size < 512 or sr < 8000 or strength <= 0.0:
+        return np.ascontiguousarray(patch, dtype=np.float32), False, False
 
     ref_mono = ref_context.mean(axis=0) if ref_context.ndim == 2 else ref_context
     patch_mono = patch[0] if patch.ndim == 2 else patch
 
     nperseg = min(1024, len(patch_mono), len(ref_mono))
     if nperseg < 256:
-        return np.ascontiguousarray(patch, dtype=np.float32), False
+        return np.ascontiguousarray(patch, dtype=np.float32), False, False
 
     freqs, psd_ref = welch(ref_mono.astype(np.float64), fs=sr, nperseg=nperseg)
     _, psd_pat = welch(patch_mono.astype(np.float64), fs=sr, nperseg=nperseg)
@@ -90,7 +151,7 @@ def apply_spectral_air_match(
     band_edges = np.array([150, 300, 600, 1200, 2400, 4800, 7500, 10500, 11800], dtype=np.float64)
     band_edges = band_edges[band_edges < nyquist * 0.96]
     if len(band_edges) < 4:
-        return np.ascontiguousarray(patch, dtype=np.float32), False
+        return np.ascontiguousarray(patch, dtype=np.float32), False, False
 
     gains_db = []
     for f0 in band_edges:
@@ -112,18 +173,16 @@ def apply_spectral_air_match(
     ctrl_freqs = np.concatenate(([0.0], band_edges / nyquist, [1.0]))
     ctrl_gains = np.concatenate(([1.0], np.power(10.0, gains_arr / 20.0), [1.0]))
     ctrl_freqs = np.clip(ctrl_freqs, 0.0, 1.0)
-    # Remove any duplicate/non-monotonic frequency points before firwin2.
     keep_mask = np.concatenate(([True], np.diff(ctrl_freqs) > 1e-6))
     ctrl_freqs = ctrl_freqs[keep_mask]
     ctrl_gains = ctrl_gains[keep_mask]
     if len(ctrl_freqs) < 3 or ctrl_freqs[-1] != 1.0:
         ctrl_freqs[-1] = 1.0
-    numtaps = 129
-    taps = firwin2(numtaps, ctrl_freqs, ctrl_gains)
+    taps = firwin2(129, ctrl_freqs, ctrl_gains)
 
     filtered = oaconvolve(patch_mono.astype(np.float64), taps, mode="same")
-    # Preserve edge continuity and avoid boundary zeroing.
-    return np.ascontiguousarray(filtered, dtype=np.float32), True
+    filtered, hf_applied = _synthesize_hf_air(filtered, ref_mono, freqs, psd_ref, sr, strength=strength)
+    return np.ascontiguousarray(filtered, dtype=np.float32), True, hf_applied
 
 
 def match_loudness(
@@ -214,29 +273,52 @@ def prepare_and_splice_patch(
     pre_pause_available_sec: float = 0.0,
     post_pause_available_sec: float = 0.0,
     apply_eq: bool = True,
+    eq_strength: float = 0.65,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
 ) -> tuple[np.ndarray, SpliceMetrics]:
-    """Extract edited span from 24kHz AuK slice, DSP-match, and splice bit-exacts elsewhere."""
+    """Extract edited span from 24kHz AuK slice, DSP-match, and splice bit-exact elsewhere."""
     orig_channels, orig_total = orig_audio.shape
     slice_start_sample = max(0, int(round(slice_start_sec * orig_sr)))
-    orig_edit_start = max(0, min(orig_total, int(round(orig_edit_start_sec * orig_sr))))
-    orig_edit_end = max(orig_edit_start + 1, min(orig_total, int(round(orig_edit_end_sec * orig_sr))))
+    start_shift_sec = start_offset_ms / 1000.0
+    end_shift_sec = end_offset_ms / 1000.0
+    adj_orig_start_sec = max(0.0, orig_edit_start_sec + start_shift_sec)
+    adj_orig_end_sec = max(adj_orig_start_sec + 0.04, orig_edit_end_sec + end_shift_sec)
 
-    # Refine cut points inside gen_slice_24k to local low-energy valleys.
-    g_start_refined, _ = find_energy_valley(
-        gen_slice_24k,
-        gen_sr,
-        max(0.0, gen_span_start_sec - 0.03),
-        min(len(gen_slice_24k) / float(gen_sr), gen_span_start_sec + 0.03),
-    )
-    g_end_refined, _ = find_energy_valley(
-        gen_slice_24k,
-        gen_sr,
-        max(g_start_refined + 0.02, gen_span_end_sec - 0.03),
-        min(len(gen_slice_24k) / float(gen_sr), gen_span_end_sec + 0.03),
-    )
+    orig_edit_start = max(0, min(orig_total, int(round(adj_orig_start_sec * orig_sr))))
+    orig_edit_end = max(orig_edit_start + 1, min(orig_total, int(round(adj_orig_end_sec * orig_sr))))
+
+    gen_dur = len(gen_slice_24k) / float(gen_sr)
+    adj_gen_start = max(0.0, min(gen_dur - 0.04, gen_span_start_sec + start_shift_sec))
+    adj_gen_end = max(adj_gen_start + 0.04, min(gen_dur, gen_span_end_sec + end_shift_sec))
+
+    # Refine cut points inside gen_slice_24k to local low-energy valleys unless manually nudged.
+    if abs(start_offset_ms) < 1.0:
+        g_start_refined, _ = find_energy_valley(
+            gen_slice_24k,
+            gen_sr,
+            max(0.0, adj_gen_start - 0.03),
+            min(gen_dur, adj_gen_start + 0.03),
+        )
+    else:
+        g_start_refined = adj_gen_start
+    if abs(end_offset_ms) < 1.0:
+        g_end_refined, _ = find_energy_valley(
+            gen_slice_24k,
+            gen_sr,
+            max(g_start_refined + 0.02, adj_gen_end - 0.03),
+            min(gen_dur, adj_gen_end + 0.03),
+        )
+    else:
+        g_end_refined = adj_gen_end
+
     gs_idx = max(0, int(round(g_start_refined * gen_sr)))
     ge_idx = max(gs_idx + 1, min(len(gen_slice_24k), int(round(g_end_refined * gen_sr))))
     patch_24k = gen_slice_24k[gs_idx:ge_idx]
+
+    if preserve_duration and abs(start_offset_ms) < 1.0 and abs(end_offset_ms) < 1.0:
+        slot_sec = (orig_edit_end - orig_edit_start) / float(orig_sr) + pre_pause_available_sec + post_pause_available_sec
+        patch_24k = _trim_dead_silence_ends(patch_24k, gen_sr, int(round(slot_sec * gen_sr)))
 
     # Reference context from the untouched surrounding slice (excluding edit span when wide enough).
     slice_end_sample = min(orig_total, slice_start_sample + int(round(24.0 * orig_sr)))
@@ -248,10 +330,16 @@ def prepare_and_splice_patch(
     # 1. Upsample mono patch from 24 kHz to source sample rate.
     patch_up = resample_audio(patch_24k[np.newaxis, :], gen_sr, orig_sr)[0]
 
-    # 2. Spectral / air tilt match.
+    # 2. Spectral / air tilt match + >12 kHz air extension.
     eq_applied = False
-    if apply_eq:
-        patch_up, eq_applied = apply_spectral_air_match(patch_up, ref_context, orig_sr)
+    hf_air_applied = False
+    if apply_eq and eq_strength > 0.0:
+        patch_up, eq_applied, hf_air_applied = apply_spectral_air_match(
+            patch_up,
+            ref_context,
+            orig_sr,
+            strength=eq_strength,
+        )
 
     # 3. LUFS / RMS loudness match.
     patch_matched, ref_lufs, before_lufs, after_lufs, gain_db = match_loudness(patch_up, ref_context, orig_sr)
@@ -280,6 +368,9 @@ def prepare_and_splice_patch(
         after_lufs=after_lufs,
         gain_db=gain_db,
         eq_applied=eq_applied,
+        hf_air_applied=hf_air_applied,
+        start_offset_ms=start_offset_ms,
+        end_offset_ms=end_offset_ms,
     )
 
 
@@ -300,6 +391,9 @@ def splice_patch_into_buffer(
     after_lufs: float = -23.0,
     gain_db: float = 0.0,
     eq_applied: bool = False,
+    hf_air_applied: bool = False,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
 ) -> tuple[np.ndarray, SpliceMetrics]:
     """Splice `(channels, M)` patch into `orig_audio` with 35ms equal-power crossfade.
 
@@ -339,7 +433,7 @@ def splice_patch_into_buffer(
             if raw_patch_len > target_len:
                 # Fit remaining excess to exact target length cleanly.
                 time_fit_ratio = raw_patch_len / float(target_len)
-                patch_ch = _time_fit_array(patch_ch, target_len)
+                patch_ch = _time_fit_array(patch_ch, target_len, sr=sr)
         else:
             # Pad shorter word symmetrically with quiet local room tone to keep exact duration.
             missing = orig_span_len - raw_patch_len
@@ -394,15 +488,59 @@ def splice_patch_into_buffer(
         patch_lufs_after=float(after_lufs),
         gain_applied_db=float(gain_db),
         eq_applied=eq_applied,
+        hf_air_applied=hf_air_applied,
         duration_delta_samples=int(out_audio.shape[1] - orig_total),
         absorbed_in_pause_samples=int(absorbed_samples),
         time_fit_ratio=round(float(time_fit_ratio), 4),
+        start_offset_ms=round(float(start_offset_ms), 2),
+        end_offset_ms=round(float(end_offset_ms), 2),
     )
     return out_audio, metrics
 
 
-def _time_fit_array(arr: np.ndarray, target_len: int) -> np.ndarray:
-    """Linear/polyphase time-fit fallback when extra word delta exceeds pause room."""
+def _trim_dead_silence_ends(patch: np.ndarray, sr: int, max_target_samples: int) -> np.ndarray:
+    """Trim leading/trailing near-silence (< -42 dB peak) only when patch overflows its slot."""
+    cur_len = len(patch)
+    excess = cur_len - max_target_samples
+    if excess <= int(0.02 * sr) or cur_len < int(0.18 * sr):
+        return patch
+
+    hop = max(1, int(round(0.005 * sr)))
+    win = max(hop, int(round(0.010 * sr)))
+    if cur_len < win:
+        return patch
+
+    starts = range(0, cur_len - win + 1, hop)
+    rms = np.array([float(np.sqrt(np.mean(patch[i : i + win] ** 2))) for i in starts], dtype=np.float64)
+    if rms.size == 0:
+        return patch
+    peak_rms = float(np.max(rms))
+    if peak_rms < 1e-5:
+        return patch
+
+    thresh = max(peak_rms * 0.008, 1e-5)
+    active = np.flatnonzero(rms >= thresh)
+    if active.size == 0:
+        return patch
+
+    guard = int(round(0.025 * sr))
+    min_keep = int(round(0.12 * sr))
+    speech_start = max(0, int(active[0]) * hop - guard)
+    speech_end = min(cur_len, int(active[-1]) * hop + win + guard)
+    if speech_end - speech_start < min_keep:
+        return patch
+
+    # Trim trailing dead silence first, then leading, stopping as soon as excess is recovered.
+    trim_right = min(excess, max(0, cur_len - speech_end))
+    trim_left = min(excess - trim_right, speech_start)
+    new_start = trim_left
+    new_end = cur_len - trim_right
+    if new_end - new_start < min_keep:
+        return patch
+    return patch[new_start:new_end]
+
+
+def _linear_resample_array(arr: np.ndarray, target_len: int) -> np.ndarray:
     cur_len = arr.shape[1]
     if cur_len == target_len:
         return arr
@@ -412,3 +550,84 @@ def _time_fit_array(arr: np.ndarray, target_len: int) -> np.ndarray:
     for ch in range(arr.shape[0]):
         out[ch] = np.interp(x_new, x_old, arr[ch].astype(np.float64)).astype(np.float32)
     return out
+
+
+def _wsola_find_match(
+    mono: np.ndarray,
+    ref: np.ndarray,
+    nom_in: int,
+    lo: int,
+    hi: int,
+    max_seek: int,
+) -> int:
+    """Pick input offset in [lo, hi] minimizing waveform phase mismatch with ref overlap."""
+    nom_clamped = max(lo, min(hi, nom_in))
+    if hi <= lo:
+        return nom_clamped
+    ref_e = float(np.dot(ref, ref))
+    if ref_e <= 1e-10:
+        return nom_clamped
+
+    ref_len = len(ref)
+    cand = mono[lo : hi + ref_len]
+    dots = np.correlate(cand, ref, mode="valid")
+    sq = np.concatenate(([0.0], np.cumsum(cand * cand)))
+    cand_e = np.maximum(sq[ref_len:] - sq[:-ref_len], 1e-12)
+    offsets = (np.arange(len(dots), dtype=np.float64) + lo - nom_clamped) / float(max(1, max_seek))
+    score = (dots / np.sqrt(ref_e * cand_e)) - 1e-4 * (offsets * offsets)
+    return lo + int(np.argmax(score))
+
+
+def _time_fit_array(arr: np.ndarray, target_len: int, *, sr: int = 44100) -> np.ndarray:
+    """Pitch- and formant-preserving stereo-coherent WSOLA time-scale modification."""
+    cur_len = arr.shape[1]
+    if cur_len == target_len or target_len <= 0:
+        return arr
+
+    win_len = max(128, int(round(0.024 * sr)))
+    win_len += win_len % 2
+    hs = win_len // 2
+    max_seek = max(32, int(round(0.012 * sr)))
+
+    if cur_len < win_len + 16 or target_len < win_len + 16:
+        return _linear_resample_array(arr, target_len)
+
+    t_idx = np.arange(win_len, dtype=np.float64) + 0.5
+    win = 0.5 * (1.0 - np.cos(2.0 * np.pi * t_idx / win_len))
+    w0 = win.copy()
+    w0[:hs] = 1.0
+
+    channels = arr.shape[0]
+    arr64 = arr.astype(np.float64)
+    mono = np.mean(arr64, axis=0)
+    out = np.zeros((channels, target_len), dtype=np.float64)
+    win_sum = np.zeros(target_len, dtype=np.float64)
+
+    out[:, :win_len] += arr64[:, :win_len] * w0[np.newaxis, :]
+    win_sum[:win_len] += w0
+    prev_in = 0
+    pos_out = hs
+    scale = (cur_len - win_len) / float(max(1, target_len - win_len))
+
+    while pos_out + win_len < target_len:
+        ref = mono[prev_in + hs : prev_in + win_len]
+        nom_in = max(0, min(cur_len - win_len, int(round(pos_out * scale))))
+        lo = max(0, nom_in - max_seek)
+        hi = min(cur_len - win_len, nom_in + max_seek)
+        best_in = _wsola_find_match(mono, ref, nom_in, lo, hi, max_seek)
+        out[:, pos_out : pos_out + win_len] += arr64[:, best_in : best_in + win_len] * win[np.newaxis, :]
+        win_sum[pos_out : pos_out + win_len] += win
+        prev_in = best_in
+        pos_out += hs
+
+    rem = target_len - pos_out
+    w_end = np.ones(rem, dtype=np.float64)
+    w_end[:hs] = win[:hs]
+    ref_end = mono[prev_in + hs : prev_in + win_len]
+    nom_end = cur_len - rem
+    lo_end = max(0, nom_end - max_seek)
+    best_end = _wsola_find_match(mono, ref_end, nom_end, lo_end, nom_end, max_seek)
+    out[:, pos_out:target_len] += arr64[:, best_end : best_end + rem] * w_end[np.newaxis, :]
+    win_sum[pos_out:target_len] += w_end
+
+    return (out / np.maximum(win_sum[np.newaxis, :], 1e-8)).astype(np.float32)

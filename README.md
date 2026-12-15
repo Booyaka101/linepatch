@@ -13,11 +13,12 @@ LinePatch aligns every word with `faster-whisper`, isolates a silence-padded win
 ## Features
 
 - **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo). Click any word or Shift-click a 1-10 word span.
-- **Pause-bounded `<=24s` slicer:** Automatically snaps context edges to inter-word silence valleys, and enforces phrase-split suggestions when a selected span exceeds 24 seconds.
-- **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `De-reverb`, `Denoise`, and `Enhance speech`.
+- **Pause-bounded `<=24s` slicer & batch splits:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and runs sequential batch patching across all splits for acoustic/enhancement tasks (`--split-long` or UI button).
+- **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `Add nonverbal` (`breath`/`cough`/`laugh`/`sigh`), `De-reverb`, `Denoise`, and `Enhance speech`.
 - **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
 - **Two-take round-trip verification:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, and ranks candidates by target-span WER and context preservation.
-- **Bit-exact stereo preservation:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt and LUFS/RMS matching, performs a 35 ms equal-power raised-cosine crossfade, absorbs word-length deltas in adjacent pause silence to keep timeline duration exact, and leaves samples outside the edit window bit-exact.
+- **Bit-exact stereo preservation & HF air extension:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt, 12-19.5 kHz studio air synthesis (when source audio has >12 kHz air), and LUFS/RMS matching, performs a 35 ms equal-power raised-cosine crossfade, absorbs word-length deltas in adjacent pause silence to keep timeline duration exact, and leaves samples outside the edit window bit-exact.
+- **Interactive fine-trim handles:** Drag the green splice edge handles on the waveform or adjust `Start Trim`, `End Trim`, `Fade ms`, and `Air EQ %` sliders to re-splice instantaneously on CPU without re-running the GPU.
 - **Instant Spacebar A/B playback:** Synchronized WebAudio dual-buffer player flips live between Original (A) and Patched (B).
 - **Video-safe export:** Exports lossless `.wav`, `.flac`, `.mp3`, or re-muxes `.mp4`/`.mkv` video frames untouched via `ffmpeg -c:v copy`.
 - **Issue #23 shouting detector:** Measures clip RMS, crest factor, and strained upper-mid energy, surfacing an advisory banner when intense yelling approaches upstream AuK intensity limits.
@@ -132,8 +133,8 @@ linepatch patch podcast.mp4 --span "Tuesday" --replace "Thursday" -o podcast_pat
 ## Limitations & Licensing
 
 - **License boundary:** LinePatch source code and `Tencent-Hunyuan/AuK` / `AuK-Flash` weights are MIT licensed. However, `AuK` requires `Qwen/Qwen2.5-Omni-3B` as a frozen condition encoder, which is licensed under the **Qwen Research License** (non-commercial personal and research use only unless you hold a separate commercial license from Alibaba Cloud).
-- **24-second slice cap:** Single edits operate within a `<=24s` silence-padded window. Longer selections must be split at suggested pauses.
-- **24 kHz model core:** AuK generates 24 kHz mono latents. LinePatch applies spectral tilt compensation and LUFS matching when splicing back into 44.1/48 kHz stereo recordings, though extreme acoustic differences can still be audible under critical studio monitoring.
+- **24-second slice cap:** Single edits operate within a `<=24s` silence-padded window. Longer selections show pause-bounded phrase splits (and acoustic/enhancement tasks can be batch-patched sequentially across all splits via `--split-long` or the UI batch button).
+- **24 kHz model core:** AuK generates 24 kHz mono latents. LinePatch applies spectral tilt compensation, >12 kHz harmonic air extension, and LUFS matching when splicing back into 40/44.1/48 kHz recordings, though extreme acoustic differences can still be audible under critical studio monitoring.
 - **Shouting / screaming vocals (AuK Issue #23):** Both `AuK` and `AuK-Flash` flatten extreme shouting intensity and pitch elevation. LinePatch flags high-crest strained clips with an advisory banner so you can verify A/B output.
 
 ## First Distribution Step

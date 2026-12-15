@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 export default function WaveformCanvas({
   originalPeaks,
@@ -10,8 +10,11 @@ export default function WaveformCanvas({
   pauses,
   zoom,
   onSeek,
+  onTrimEdges,
 }) {
   const canvasRef = useRef(null);
+  const dragRef = useRef(null);
+  const [hoverHandle, setHoverHandle] = useState(null);
 
   const duration = originalPeaks?.duration_sec || 0;
   const viewDuration = duration > 0 ? duration / Math.max(1, zoom) : 0;
@@ -62,12 +65,19 @@ export default function WaveformCanvas({
       ctx.fillRect(sx1, 0, Math.max(2, sx2 - sx1), height);
     }
 
-    // 2. Highlight active patched splice region when Track B is visible or edit exists
+    // 2. Highlight active patched splice region & trim handles
     if (editWindow) {
       const ex1 = toX(editWindow.startSec);
       const ex2 = toX(editWindow.endSec);
       ctx.fillStyle = 'rgba(34, 197, 94, 0.16)';
       ctx.fillRect(ex1, 0, Math.max(2, ex2 - ex1), height);
+
+      // Interactive edge trim bars
+      ctx.fillStyle = '#4ade80';
+      ctx.fillRect(ex1 - 1.5 * dpr, 0, 3 * dpr, height);
+      ctx.fillRect(ex2 - 1.5 * dpr, 0, 3 * dpr, height);
+      ctx.fillRect(ex1 - 5 * dpr, 0, 10 * dpr, 12 * dpr);
+      ctx.fillRect(ex2 - 5 * dpr, 0, 10 * dpr, 12 * dpr);
     }
 
     // 3. Draw pause markers along bottom
@@ -131,12 +141,51 @@ export default function WaveformCanvas({
     }
   }, [originalPeaks, patchedPeaks, activeTrack, currentTime, contextWindow, editWindow, pauses, zoom, duration, viewStart, viewEnd, viewDuration]);
 
-  const handleClick = (e) => {
-    if (!duration || viewDuration <= 0 || !canvasRef.current) return;
+  const secForClientX = (clientX) => {
     const rect = canvasRef.current.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const sec = viewStart + ratio * viewDuration;
-    onSeek(sec);
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return viewStart + ratio * viewDuration;
+  };
+
+  const detectEdgeHandle = (clientX) => {
+    if (!editWindow || !canvasRef.current || viewDuration <= 0) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const x1 = ((editWindow.startSec - viewStart) / viewDuration) * rect.width;
+    const x2 = ((editWindow.endSec - viewStart) / viewDuration) * rect.width;
+    if (Math.abs(x - x1) <= 10) return 'start';
+    if (Math.abs(x - x2) <= 10) return 'end';
+    return null;
+  };
+
+  const handlePointerDown = (e) => {
+    if (!duration || viewDuration <= 0 || !canvasRef.current) return;
+    const handle = detectEdgeHandle(e.clientX);
+    if (handle && onTrimEdges) {
+      dragRef.current = { handle, originX: e.clientX, startSec: editWindow.startSec, endSec: editWindow.endSec };
+      canvasRef.current.setPointerCapture(e.pointerId);
+      return;
+    }
+    onSeek(secForClientX(e.clientX));
+  };
+
+  const handlePointerMove = (e) => {
+    if (!dragRef.current) {
+      setHoverHandle(detectEdgeHandle(e.clientX));
+      return;
+    }
+  };
+
+  const handlePointerUp = (e) => {
+    if (!dragRef.current || !onTrimEdges || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const deltaSec = ((e.clientX - dragRef.current.originX) / rect.width) * viewDuration;
+    const deltaMs = Math.max(-80, Math.min(80, Math.round(deltaSec * 1000)));
+    const which = dragRef.current.handle;
+    dragRef.current = null;
+    if (Math.abs(deltaMs) >= 2) {
+      onTrimEdges(which, deltaMs);
+    }
   };
 
   return (
@@ -144,8 +193,11 @@ export default function WaveformCanvas({
       <canvas
         ref={canvasRef}
         className="waveform-canvas"
-        onClick={handleClick}
-        aria-label="Audio waveform timeline. Click to seek playback cursor."
+        style={{ cursor: hoverHandle ? 'ew-resize' : 'crosshair' }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        aria-label="Audio waveform timeline. Click to seek or drag green splice edges to fine-trim."
       />
     </div>
   );

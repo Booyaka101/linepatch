@@ -27,6 +27,14 @@ def test_cookbook_instruction_templates_exact():
     assert build_auk_instruction("volume", volume_db=-5) == "Decrease the volume by 5 dB."
     assert build_auk_instruction("remove_nonverbal", nonverbal_target="breaths") == "Remove all breaths from the audio."
     assert (
+        build_auk_instruction("add_nonverbal", nonverbal_target="cough", anchor="We tested", remove_side="before")
+        == "Add a cough before 'We tested'"
+    )
+    assert (
+        build_auk_instruction("add_nonverbal", nonverbal_target="inhale", anchor="noon", remove_side="after")
+        == "Add an inhale after 'noon'"
+    )
+    assert (
         build_auk_instruction("dereverb")
         == "Remove only the room reverberation, preserve everything else, and output audio of the same length."
     )

@@ -14,8 +14,11 @@ export default function TranscriptView({
   contextWindow,
   currentTime,
   activeEdit,
+  task,
+  busy,
   onSelectWord,
   onApplySplit,
+  onBatchSplit,
 }) {
   if (!words || words.length === 0) {
     return (
@@ -62,6 +65,16 @@ export default function TranscriptView({
         <div className="banner banner-error" role="alert" style={{ marginBottom: 10, flexDirection: 'column', alignItems: 'flex-start' }}>
           <strong>Selected span exceeds AuK&apos;s 24s context window ({contextWindow.span_duration.toFixed(1)}s). Pick a pause-bounded phrase split:</strong>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {!['replace', 'insert_before', 'insert_after', 'remove', 'lyric_edit'].includes(task) && onBatchSplit && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={onBatchSplit}
+              >
+                Patch All {contextWindow.split_suggestions.length} Splits Sequentially
+              </button>
+            )}
             {contextWindow.split_suggestions.map((chunk, i) => (
               <button
                 key={`${chunk.start_word_idx}-${chunk.end_word_idx}`}

@@ -29,10 +29,12 @@ from linepatch.models import (
 from linepatch.pipeline import (
     ProjectStore,
     commit_pending_edit,
+    execute_batch_split_edit,
     execute_edit,
     export_session_audio,
     load_project,
     preview_edit_plan,
+    resplice_pending_edit,
     select_candidate,
     undo_last_commit,
 )
@@ -76,6 +78,15 @@ class AuditionRequest(BaseModel):
     candidate_index: int = Field(ge=0)
 
 
+class RespliceRequest(BaseModel):
+    project_id: str
+    candidate_index: int | None = Field(default=None, ge=0)
+    start_offset_ms: float = Field(default=0.0, ge=-80.0, le=80.0)
+    end_offset_ms: float = Field(default=0.0, ge=-80.0, le=80.0)
+    fade_ms: float = Field(default=35.0, ge=5.0, le=200.0)
+    eq_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+
+
 class CommitRequest(BaseModel):
     project_id: str
     realign: bool = False
@@ -92,8 +103,8 @@ class DownloadRequest(BaseModel):
     include_base: bool = False
 
 
-def _edit_request_kwargs(req: EditRequest) -> dict[str, Any]:
-    return {
+def _edit_request_kwargs(req: EditRequest, *, include_execution: bool = False) -> dict[str, Any]:
+    base: dict[str, Any] = {
         "start_word_idx": req.start_word_idx,
         "end_word_idx": req.end_word_idx,
         "task": req.task,
@@ -105,6 +116,19 @@ def _edit_request_kwargs(req: EditRequest) -> dict[str, Any]:
         "volume_db": req.volume_db,
         "nonverbal_target": req.nonverbal_target,
     }
+    if include_execution:
+        base.update(
+            {
+                "vocal_mode": req.vocal_mode,
+                "model_variant": req.model_variant,
+                "num_takes": req.num_takes,
+                "preserve_duration": req.preserve_duration,
+                "fade_ms": req.fade_ms,
+                "whisper_model": req.whisper_model,
+                "use_whisperx": req.use_whisperx,
+            }
+        )
+    return base
 
 
 def create_app(store: ProjectStore | None = None) -> FastAPI:
@@ -203,16 +227,27 @@ def create_app(store: ProjectStore | None = None) -> FastAPI:
     @app.post("/api/edit")
     def run_edit(req: EditRequest) -> dict[str, Any]:
         session = app.state.store.get(req.project_id)
-        record = execute_edit(
+        record = execute_edit(session, **_edit_request_kwargs(req, include_execution=True))
+        return {
+            "edit": record.to_dict(),
+            "patched_peaks": record.active_candidate.peaks,
+        }
+
+    @app.post("/api/edit-split")
+    def run_edit_split(req: EditRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        return execute_batch_split_edit(session, **_edit_request_kwargs(req, include_execution=True))
+
+    @app.post("/api/resplice")
+    def resplice(req: RespliceRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        record = resplice_pending_edit(
             session,
-            **_edit_request_kwargs(req),
-            vocal_mode=req.vocal_mode,
-            model_variant=req.model_variant,
-            num_takes=req.num_takes,
-            preserve_duration=req.preserve_duration,
+            candidate_index=req.candidate_index,
+            start_offset_ms=req.start_offset_ms,
+            end_offset_ms=req.end_offset_ms,
             fade_ms=req.fade_ms,
-            whisper_model=req.whisper_model,
-            use_whisperx=req.use_whisperx,
+            eq_strength=req.eq_strength,
         )
         return {
             "edit": record.to_dict(),

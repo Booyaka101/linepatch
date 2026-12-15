@@ -24,9 +24,14 @@ export default function App() {
   const [speedFactor, setSpeedFactor] = useState(1.25);
   const [volumeDb, setVolumeDb] = useState(5);
   const [nonverbalTarget, setNonverbalTarget] = useState('breaths');
+  const [removeSide, setRemoveSide] = useState('before');
   const [vocalMode, setVocalMode] = useState(false);
   const [modelVariant, setModelVariant] = useState('flash');
   const [preserveDuration, setPreserveDuration] = useState(true);
+  const [trimStartMs, setTrimStartMs] = useState(0);
+  const [trimEndMs, setTrimEndMs] = useState(0);
+  const [fadeMs, setFadeMs] = useState(35);
+  const [eqStrength, setEqStrength] = useState(0.65);
 
   const [preview, setPreview] = useState(null);
   const [previewError, setPreviewError] = useState(null);
@@ -158,6 +163,7 @@ export default function App() {
             speed_factor: speedFactor,
             volume_db: volumeDb,
             nonverbal_target: nonverbalTarget,
+            remove_side: removeSide,
           }),
         });
         const data = await res.json();
@@ -211,6 +217,25 @@ export default function App() {
     }
   };
 
+  const buildEditBody = () => ({
+    project_id: project.project_id,
+    start_word_idx: selection.start,
+    end_word_idx: selection.end,
+    task,
+    new_text: newText || undefined,
+    anchor: anchor || undefined,
+    remove_side: removeSide,
+    pitch_semitones: pitchSemitones,
+    speed_factor: speedFactor,
+    volume_db: volumeDb,
+    nonverbal_target: nonverbalTarget,
+    vocal_mode: vocalMode || task === 'lyric_edit',
+    model_variant: modelVariant,
+    num_takes: 2,
+    preserve_duration: preserveDuration,
+    fade_ms: fadeMs,
+  });
+
   const handleRunPatch = async () => {
     if (!project || !selection) return;
     setBusy(true);
@@ -220,30 +245,69 @@ export default function App() {
       const res = await fetch('/api/edit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          project_id: project.project_id,
-          start_word_idx: selection.start,
-          end_word_idx: selection.end,
-          task,
-          new_text: newText || undefined,
-          anchor: anchor || undefined,
-          pitch_semitones: pitchSemitones,
-          speed_factor: speedFactor,
-          volume_db: volumeDb,
-          nonverbal_target: nonverbalTarget,
-          vocal_mode: vocalMode || task === 'lyric_edit',
-          model_variant: modelVariant,
-          num_takes: 2,
-          preserve_duration: preserveDuration,
-        }),
+        body: JSON.stringify(buildEditBody()),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Patch failed');
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
+      setTrimStartMs(0);
+      setTrimEndMs(0);
       await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${Date.now()}`);
       engineRef.current.setActiveTrack('B');
       setStatusMsg('Patch complete! Press Spacebar to toggle A/B (Original vs Patched) during playback.');
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResplice = async (overrideStartMs = trimStartMs, overrideEndMs = trimEndMs) => {
+    if (!project || !activeEdit) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/resplice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_id: project.project_id,
+          candidate_index: activeEdit.selected_candidate_index,
+          start_offset_ms: overrideStartMs,
+          end_offset_ms: overrideEndMs,
+          fade_ms: fadeMs,
+          eq_strength: eqStrength,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Resplice failed');
+      setActiveEdit(data.edit);
+      setPatchedPeaks(data.patched_peaks);
+      await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${Date.now()}`);
+      setStatusMsg(`Re-spliced edges (${overrideStartMs}ms / ${overrideEndMs}ms, fade ${fadeMs}ms).`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBatchSplit = async () => {
+    if (!project || !selection) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg('Patching >24s span sequentially across pause-bounded chunks...');
+    try {
+      const res = await fetch('/api/edit-split', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildEditBody()),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Batch split failed');
+      await applyProjectPayload(data);
+      setStatusMsg(`Applied ${data.batch_splits?.length || 0} pause-bounded chunks sequentially.`);
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -487,6 +551,13 @@ export default function App() {
               pauses={pauses}
               zoom={zoom}
               onSeek={(sec) => engineRef.current.seek(sec)}
+              onTrimEdges={(which, deltaMs) => {
+                const nextStart = which === 'start' ? Math.max(-80, Math.min(80, trimStartMs + deltaMs)) : trimStartMs;
+                const nextEnd = which === 'end' ? Math.max(-80, Math.min(80, trimEndMs + deltaMs)) : trimEndMs;
+                setTrimStartMs(nextStart);
+                setTrimEndMs(nextEnd);
+                handleResplice(nextStart, nextEnd);
+              }}
             />
 
             <div className="transport-bar">
@@ -552,8 +623,11 @@ export default function App() {
             contextWindow={preview?.context}
             currentTime={currentTime}
             activeEdit={activeEdit}
+            task={task}
+            busy={busy}
             onSelectWord={handleSelectWord}
             onApplySplit={(s, e) => setSelection({ start: s, end: e })}
+            onBatchSplit={handleBatchSplit}
           />
         </div>
 
@@ -565,6 +639,8 @@ export default function App() {
           onNewTextChange={setNewText}
           anchor={anchor}
           onAnchorChange={setAnchor}
+          removeSide={removeSide}
+          onRemoveSideChange={setRemoveSide}
           pitchSemitones={pitchSemitones}
           onPitchChange={setPitchSemitones}
           speedFactor={speedFactor}
@@ -579,6 +655,15 @@ export default function App() {
           onModelVariantChange={setModelVariant}
           preserveDuration={preserveDuration}
           onPreserveDurationChange={setPreserveDuration}
+          trimStartMs={trimStartMs}
+          onTrimStartChange={setTrimStartMs}
+          trimEndMs={trimEndMs}
+          onTrimEndChange={setTrimEndMs}
+          fadeMs={fadeMs}
+          onFadeMsChange={setFadeMs}
+          eqStrength={eqStrength}
+          onEqStrengthChange={setEqStrength}
+          onApplyResplice={() => handleResplice(trimStartMs, trimEndMs)}
           preview={preview}
           previewError={previewError}
           busy={busy}

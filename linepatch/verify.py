@@ -150,12 +150,15 @@ def locate_span_in_transcript(
         return fallback_start, fallback_end, ""
 
     if task not in CONTENT_EDIT_TASKS:
+        scale = (gen_duration / max(slice_duration, 1e-3)) if task == "speed" else 1.0
+        s_t = ctx.edit_start_in_slice * scale
+        e_t = min(gen_duration, ctx.edit_end_in_slice * scale)
         matched = [
             w.text
             for w in gen_words
-            if w.end >= fallback_start - 0.04 and w.start <= fallback_end + 0.04
+            if s_t <= 0.5 * (w.start + w.end) <= e_t
         ]
-        return fallback_start, fallback_end, " ".join(matched)
+        return s_t, max(s_t + 0.04, e_t), " ".join(matched)
 
     gen_tokens = [w.clean_text for w in gen_words]
     pre_tokens = [w.clean_text for w in ctx.prefix_words if w.clean_text]

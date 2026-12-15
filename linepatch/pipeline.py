@@ -18,9 +18,11 @@ from linepatch.align import (
     compute_context_window,
     detect_pauses,
     find_words_for_phrase,
+    suggest_phrase_splits,
     transcribe_audio,
 )
 from linepatch.auk_bridge import (
+    CONTENT_EDIT_TASKS,
     EditTask,
     build_auk_instruction,
     estimate_target_duration,
@@ -48,6 +50,8 @@ class CandidateResult:
     metrics: SpliceMetrics
     patched_audio: np.ndarray
     peaks: dict[str, Any]
+    gen_audio_24k: np.ndarray
+    gen_sr: int
 
     def to_summary(self, *, include_peaks: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -73,6 +77,10 @@ class EditRecord:
     model_variant: ModelVariant
     candidates: list[CandidateResult]
     selected_candidate_index: int
+    preserve_duration: bool = True
+    slice_start_sample: int = 0
+    vocals_slice: np.ndarray | None = None
+    accomp_slice: np.ndarray | None = None
     created_at: float = field(default_factory=time.time)
 
     @property
@@ -244,6 +252,84 @@ def preview_edit_plan(
     }
 
 
+def _splice_candidate_audio(
+    working_audio: np.ndarray,
+    sr: int,
+    ctx: ContextWindow,
+    gen_audio_24k: np.ndarray,
+    gen_sr: int,
+    ver: CandidateVerification,
+    *,
+    effective_vocal_mode: bool,
+    vocals_slice: np.ndarray | None,
+    accomp_slice: np.ndarray | None,
+    slice_s: int,
+    fade_ms: float,
+    preserve_duration: bool,
+    eq_strength: float = 0.65,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
+) -> tuple[np.ndarray, SpliceMetrics]:
+    if effective_vocal_mode and vocals_slice is not None and accomp_slice is not None:
+        patched_vocals, v_metrics = prepare_and_splice_patch(
+            vocals_slice,
+            sr,
+            gen_audio_24k,
+            gen_sr,
+            slice_start_sec=0.0,
+            orig_edit_start_sec=ctx.edit_start_in_slice,
+            orig_edit_end_sec=ctx.edit_end_in_slice,
+            gen_span_start_sec=ver.located_span_start,
+            gen_span_end_sec=ver.located_span_end,
+            fade_ms=fade_ms,
+            preserve_duration=True,
+            pre_pause_available_sec=ctx.pre_pause_available,
+            post_pause_available_sec=ctx.post_pause_available,
+            eq_strength=eq_strength,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+        )
+        remixed_slice = np.clip(patched_vocals + accomp_slice, -1.0, 1.0).astype(np.float32)
+        e_in_s = v_metrics.edit_start_sample
+        e_in_e = v_metrics.edit_end_sample
+        return splice_patch_into_buffer(
+            working_audio,
+            sr,
+            remixed_slice[:, e_in_s:e_in_e],
+            slice_s + e_in_s,
+            slice_s + e_in_e,
+            fade_ms=fade_ms,
+            preserve_duration=True,
+            ref_lufs=v_metrics.ref_lufs,
+            before_lufs=v_metrics.patch_lufs_before,
+            after_lufs=v_metrics.patch_lufs_after,
+            gain_db=v_metrics.gain_applied_db,
+            eq_applied=v_metrics.eq_applied,
+            hf_air_applied=v_metrics.hf_air_applied,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+        )
+
+    return prepare_and_splice_patch(
+        working_audio,
+        sr,
+        gen_audio_24k,
+        gen_sr,
+        slice_start_sec=ctx.slice_start,
+        orig_edit_start_sec=ctx.span_start,
+        orig_edit_end_sec=ctx.span_end,
+        gen_span_start_sec=ver.located_span_start,
+        gen_span_end_sec=ver.located_span_end,
+        fade_ms=fade_ms,
+        preserve_duration=preserve_duration,
+        pre_pause_available_sec=ctx.pre_pause_available,
+        post_pause_available_sec=ctx.post_pause_available,
+        eq_strength=eq_strength,
+        start_offset_ms=start_offset_ms,
+        end_offset_ms=end_offset_ms,
+    )
+
+
 def execute_edit(
     session: ProjectSession,
     *,
@@ -349,57 +435,20 @@ def execute_edit(
         candidate_results: list[CandidateResult] = []
         for ver in verifications:
             take = take_by_idx[ver.candidate_index]
-            if effective_vocal_mode and vocals_slice is not None and accomp_slice is not None:
-                # Splice patched vocal cleanly into isolated vocal stem, remix with accompaniment,
-                # then splice only the edit window back into untouched master stereo audio.
-                patched_vocals, v_metrics = prepare_and_splice_patch(
-                    vocals_slice,
-                    sr,
-                    take.audio_24k,
-                    take.sample_rate,
-                    slice_start_sec=0.0,
-                    orig_edit_start_sec=ctx.edit_start_in_slice,
-                    orig_edit_end_sec=ctx.edit_end_in_slice,
-                    gen_span_start_sec=ver.located_span_start,
-                    gen_span_end_sec=ver.located_span_end,
-                    fade_ms=fade_ms,
-                    preserve_duration=True,
-                    pre_pause_available_sec=ctx.pre_pause_available,
-                    post_pause_available_sec=ctx.post_pause_available,
-                )
-                remixed_slice = np.clip(patched_vocals + accomp_slice, -1.0, 1.0).astype(np.float32)
-                e_in_s = v_metrics.edit_start_sample
-                e_in_e = v_metrics.edit_end_sample
-                patched_full, metrics = splice_patch_into_buffer(
-                    audio,
-                    sr,
-                    remixed_slice[:, e_in_s:e_in_e],
-                    slice_s + e_in_s,
-                    slice_s + e_in_e,
-                    fade_ms=fade_ms,
-                    preserve_duration=True,
-                    ref_lufs=v_metrics.ref_lufs,
-                    before_lufs=v_metrics.patch_lufs_before,
-                    after_lufs=v_metrics.patch_lufs_after,
-                    gain_db=v_metrics.gain_applied_db,
-                    eq_applied=v_metrics.eq_applied,
-                )
-            else:
-                patched_full, metrics = prepare_and_splice_patch(
-                    audio,
-                    sr,
-                    take.audio_24k,
-                    take.sample_rate,
-                    slice_start_sec=ctx.slice_start,
-                    orig_edit_start_sec=ctx.span_start,
-                    orig_edit_end_sec=ctx.span_end,
-                    gen_span_start_sec=ver.located_span_start,
-                    gen_span_end_sec=ver.located_span_end,
-                    fade_ms=fade_ms,
-                    preserve_duration=preserve_duration,
-                    pre_pause_available_sec=ctx.pre_pause_available,
-                    post_pause_available_sec=ctx.post_pause_available,
-                )
+            patched_full, metrics = _splice_candidate_audio(
+                audio,
+                sr,
+                ctx,
+                take.audio_24k,
+                take.sample_rate,
+                ver,
+                effective_vocal_mode=effective_vocal_mode,
+                vocals_slice=vocals_slice,
+                accomp_slice=accomp_slice,
+                slice_s=slice_s,
+                fade_ms=fade_ms,
+                preserve_duration=preserve_duration,
+            )
 
             peaks = compute_waveform_peaks(patched_full, sr)
             candidate_results.append(
@@ -410,6 +459,8 @@ def execute_edit(
                     metrics=metrics,
                     patched_audio=patched_full,
                     peaks=peaks,
+                    gen_audio_24k=take.audio_24k,
+                    gen_sr=take.sample_rate,
                 )
             )
 
@@ -425,9 +476,101 @@ def execute_edit(
             model_variant=model_variant,
             candidates=candidate_results,
             selected_candidate_index=best_idx,
+            preserve_duration=preserve_duration,
+            slice_start_sample=slice_s,
+            vocals_slice=vocals_slice,
+            accomp_slice=accomp_slice,
         )
         session.current_edit = record
         return record
+
+
+def resplice_pending_edit(
+    session: ProjectSession,
+    *,
+    candidate_index: int | None = None,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
+    fade_ms: float = 35.0,
+    eq_strength: float = 0.65,
+) -> EditRecord:
+    """Re-splice an already-generated candidate on CPU with fine boundary/crossfade/EQ adjustments."""
+    with session.lock:
+        if session.current_edit is None:
+            raise ValueError("No pending edit to resplice.")
+        edit = session.current_edit
+        target_idx = edit.selected_candidate_index if candidate_index is None else int(candidate_index)
+        cand = next((c for c in edit.candidates if c.index == target_idx), None)
+        if cand is None:
+            raise ValueError(f"Candidate {target_idx} not found.")
+        edit.selected_candidate_index = target_idx
+
+        patched_full, metrics = _splice_candidate_audio(
+            session.working_audio,
+            session.sample_rate,
+            edit.context,
+            cand.gen_audio_24k,
+            cand.gen_sr,
+            cand.verification,
+            effective_vocal_mode=edit.vocal_mode,
+            vocals_slice=edit.vocals_slice,
+            accomp_slice=edit.accomp_slice,
+            slice_s=edit.slice_start_sample,
+            fade_ms=fade_ms,
+            preserve_duration=edit.preserve_duration,
+            eq_strength=eq_strength,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+        )
+        cand.patched_audio = patched_full
+        cand.metrics = metrics
+        cand.peaks = compute_waveform_peaks(patched_full, session.sample_rate)
+        return edit
+
+
+def execute_batch_split_edit(
+    session: ProjectSession,
+    *,
+    start_word_idx: int,
+    end_word_idx: int,
+    task: EditTask,
+    **edit_kwargs: Any,
+) -> dict[str, Any]:
+    """Automatically split a >24s selection at pauses and apply edits sequentially."""
+    if task in CONTENT_EDIT_TASKS:
+        raise ValueError(
+            "Content/lyric word replacement across >24s spans must be applied to individual phrase splits "
+            "so each replacement phrase aligns cleanly."
+        )
+    words = session.transcript.words
+    pauses = session.transcript.pauses
+    splits = suggest_phrase_splits(words, pauses, start_word_idx, end_word_idx)
+    if not splits:
+        raise ValueError("Could not compute phrase splits for the selected span.")
+
+    applied: list[dict[str, Any]] = []
+    for chunk in splits:
+        rec = execute_edit(
+            session,
+            start_word_idx=int(chunk["start_word_idx"]),
+            end_word_idx=int(chunk["end_word_idx"]),
+            task=task,
+            **edit_kwargs,
+        )
+        applied.append(
+            {
+                "start_word_idx": chunk["start_word_idx"],
+                "end_word_idx": chunk["end_word_idx"],
+                "duration_sec": chunk["duration_sec"],
+                "instruction": rec.instruction,
+                "winner_score": round(rec.active_candidate.verification.overall_score, 4),
+            }
+        )
+        commit_pending_edit(session, realign=False)
+
+    payload = session.to_load_payload()
+    payload["batch_splits"] = applied
+    return payload
 
 
 def select_candidate(session: ProjectSession, candidate_index: int) -> EditRecord:

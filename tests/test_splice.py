@@ -113,3 +113,70 @@ def test_match_loudness_brings_quiet_patch_to_reference():
     assert gain_db > 10.0
     assert abs(after_lufs - ref_lufs) < abs(before_lufs - ref_lufs)
     assert np.max(np.abs(matched)) <= 0.95
+
+
+def test_hf_air_exciter_and_trim_offsets():
+    from linepatch.splice import apply_spectral_air_match
+
+    sr = 48000
+    n = sr * 2
+    t = np.arange(n) / sr
+    # Studio reference containing sibilants (7.5 kHz) and genuine air (>14 kHz)
+    ref = (0.12 * np.sin(2 * np.pi * 7500 * t) + 0.04 * np.sin(2 * np.pi * 15000 * t)).astype(np.float32)
+    # 24 kHz-limited patch with zero energy above 12 kHz
+    patch = (0.12 * np.sin(2 * np.pi * 7500 * t)).astype(np.float32)
+    matched, eq_on, hf_on = apply_spectral_air_match(patch, ref, sr, strength=0.75)
+    assert eq_on is True
+    assert hf_on is True
+
+    # Measure energy > 12 kHz before and after air synthesis
+    fft_before = np.abs(np.fft.rfft(patch))
+    fft_after = np.abs(np.fft.rfft(matched))
+    freqs = np.fft.rfftfreq(len(patch), 1.0 / sr)
+    hf_mask = (freqs >= 12500.0) & (freqs <= 19000.0)
+    assert float(np.sum(fft_after[hf_mask] ** 2)) > float(np.sum(fft_before[hf_mask] ** 2)) * 5.0
+
+    # Verify trim offsets shift edit window cleanly while keeping exterior samples bit-exact
+    orig = np.stack([ref, ref], axis=0)
+    gen_24k = np.sin(2 * np.pi * 400 * np.arange(24000 * 2) / 24000.0).astype(np.float32) * 0.1
+    patched, metrics = prepare_and_splice_patch(
+        orig,
+        sr,
+        gen_24k,
+        24000,
+        slice_start_sec=0.0,
+        orig_edit_start_sec=0.8,
+        orig_edit_end_sec=1.3,
+        gen_span_start_sec=0.8,
+        gen_span_end_sec=1.3,
+        fade_ms=25.0,
+        start_offset_ms=-20.0,
+        end_offset_ms=25.0,
+    )
+    assert patched.shape == orig.shape
+    assert metrics.start_offset_ms == -20.0
+    assert metrics.end_offset_ms == 25.0
+    assert np.array_equal(patched[:, : metrics.fade_in_start_sample], orig[:, : metrics.fade_in_start_sample])
+    assert np.array_equal(patched[:, metrics.fade_out_end_sample :], orig[:, metrics.fade_out_end_sample :])
+
+
+def test_wsola_time_fit_preserves_pitch_and_duration():
+    from linepatch.splice import _time_fit_array
+
+    sr = 44100
+    t = np.arange(sr, dtype=np.float64) / sr
+    # 220 Hz tone + 660 Hz harmonic in stereo
+    tone = 0.25 * np.sin(2.0 * np.pi * 220.0 * t) + 0.1 * np.sin(2.0 * np.pi * 660.0 * t)
+    stereo = np.stack([tone, tone * 0.7], axis=0).astype(np.float32)
+
+    target_len = int(round(sr / 1.35))
+    fitted = _time_fit_array(stereo, target_len, sr=sr)
+    assert fitted.shape == (2, target_len)
+
+    # FFT peak frequency must remain at ~220 Hz (whereas linear interp would shift it to ~297 Hz)
+    spec = np.abs(np.fft.rfft(fitted[0]))
+    freqs = np.fft.rfftfreq(target_len, 1.0 / sr)
+    peak_hz = float(freqs[int(np.argmax(spec))])
+    assert abs(peak_hz - 220.0) < 6.0
+    # Stereo amplitude ratio and continuity preserved
+    assert abs(float(np.std(fitted[1])) / float(np.std(fitted[0])) - 0.7) < 0.05

@@ -26,6 +26,7 @@ EditTask = Literal[
     "speed",
     "volume",
     "remove_nonverbal",
+    "add_nonverbal",
     "dereverb",
     "denoise",
     "enhance",
@@ -163,6 +164,13 @@ def build_auk_instruction(
             target = "breaths"
         return f"Remove all {target} from the audio."
 
+    if task == "add_nonverbal":
+        target = (nonverbal_target or "breath").strip() or "breath"
+        anc_s = _clean_span_for_prompt(anchor or old_text, "anchor")
+        side = remove_side if remove_side in {"before", "after"} else "before"
+        article = "an" if target[:1].lower() in {"a", "e", "i", "o", "u"} else "a"
+        return f"Add {article} {target} {side} '{anc_s}'"
+
     if task == "dereverb":
         return "Remove only the room reverberation, preserve everything else, and output audio of the same length."
 
@@ -217,6 +225,9 @@ def estimate_target_duration(
 
     if task == "remove_nonverbal":
         return clamp_duration_hint(max(0.4, slice_duration - 0.35))
+
+    if task == "add_nonverbal":
+        return clamp_duration_hint(slice_duration + 0.45)
 
     orig_spoken = estimate_spoken_duration(context_transcript)
     if orig_spoken <= 0:

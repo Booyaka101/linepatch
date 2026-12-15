@@ -115,3 +115,43 @@ def test_shouting_intensity_detection_and_wer():
 
     assert compute_wer("join us next thursday at noon", "Join us next Thursday at noon.") == 0.0
     assert compute_wer("thursday", "tuesday") == 1.0
+
+
+def test_locate_non_content_span_uses_word_midpoint():
+    from linepatch.align import ContextWindow, WordToken
+    from linepatch.verify import locate_span_in_transcript
+
+    words = [
+        WordToken(0, "the", 0.56, 0.82),
+        WordToken(1, "biggest", 0.82, 1.14),
+        WordToken(2, "victory", 1.14, 1.62),
+        WordToken(3, "is", 1.62, 2.02),
+    ]
+    ctx = ContextWindow(
+        slice_start=0.0,
+        slice_end=3.0,
+        span_start=0.80,
+        span_end=1.64,
+        edit_start_in_slice=0.80,
+        edit_end_in_slice=1.64,
+        selected_words=words[1:3],
+        prefix_words=words[0:1],
+        suffix_words=words[3:4],
+        selected_text="biggest victory",
+        context_transcript="the biggest victory is",
+        pre_pause_available=0.0,
+        post_pause_available=0.0,
+        word_count=2,
+        exceeds_word_guideline=False,
+        needs_phrase_split=False,
+        split_suggestions=[],
+    )
+    _, _, extracted = locate_span_in_transcript(
+        words,
+        ctx,
+        3.0,
+        3.0,
+        task="pitch",
+        expected_target="biggest victory",
+    )
+    assert extracted == "biggest victory"

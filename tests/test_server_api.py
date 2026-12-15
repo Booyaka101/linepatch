@@ -124,6 +124,24 @@ def test_rest_api_full_lifecycle(tmp_path: Path, monkeypatch):
     assert r_aud.status_code == 200
     assert r_aud.json()["edit"]["selected_candidate_index"] == 1
 
+    # Instant CPU resplice with trim & crossfade adjustments
+    r_resplice = client.post(
+        "/api/resplice",
+        json={
+            "project_id": pid,
+            "candidate_index": 1,
+            "start_offset_ms": -15.0,
+            "end_offset_ms": 20.0,
+            "fade_ms": 50.0,
+            "eq_strength": 0.9,
+        },
+    )
+    assert r_resplice.status_code == 200
+    respliced_m = r_resplice.json()["edit"]["candidates"][1]["splice_metrics"]
+    assert respliced_m["fade_ms"] == 50.0
+    assert respliced_m["start_offset_ms"] == -15.0
+    assert respliced_m["end_offset_ms"] == 20.0
+
     # Range-request streaming verification
     r_rng = client.get(f"/api/audio/{pid}/patched", headers={"Range": "bytes=0-1023"})
     assert r_rng.status_code == 206
@@ -142,3 +160,52 @@ def test_rest_api_full_lifecycle(tmp_path: Path, monkeypatch):
     r_undo = client.post(f"/api/undo/{pid}")
     assert r_undo.status_code == 200
     assert r_undo.json()["undo_depth"] == 0
+
+
+def test_rest_api_batch_split_over_24s(tmp_path: Path, monkeypatch):
+    long_wav = _write_test_wav(tmp_path / "long_40s.wav", sr=16000, sec=40.0)
+    words = [WordToken(i, f"word{i}", 0.2 + i * 0.6, 0.55 + i * 0.6, 0.98) for i in range(60)]
+    pauses = [PauseSpan(w.end, words[i + 1].start, 0.25, w.end + 0.125) for i, w in enumerate(words[:-1])]
+
+    def fake_transcribe(audio_or_path, sr=None, **kwargs):
+        return TranscriptResult(
+            language="en",
+            language_probability=0.99,
+            text=" ".join(w.text for w in words),
+            words=words,
+            pauses=pauses,
+            backend="mock-whisper",
+        )
+
+    def fake_gen(slice_audio, sr, instruction, gen_seconds, **kwargs):
+        n24 = int(round(gen_seconds * 24000))
+        return [
+            CandidateTake(0, 42, instruction, gen_seconds, np.zeros(n24, dtype=np.float32), 24000, gen_seconds),
+        ]
+
+    monkeypatch.setattr("linepatch.pipeline.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.verify.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.pipeline.generate_candidates", fake_gen)
+
+    client = TestClient(create_app())
+    r_load = client.post("/api/load", json={"path": str(long_wav)})
+    assert r_load.status_code == 200
+    pid = r_load.json()["project_id"]
+
+    # Content replacement >24s should fail clearly rather than guessing per-chunk text.
+    r_content = client.post(
+        "/api/edit-split",
+        json={"project_id": pid, "start_word_idx": 0, "end_word_idx": 59, "task": "replace", "new_text": "foo"},
+    )
+    assert r_content.status_code == 400
+
+    # Transform task >24s splits at pauses and patches all chunks sequentially.
+    r_batch = client.post(
+        "/api/edit-split",
+        json={"project_id": pid, "start_word_idx": 0, "end_word_idx": 59, "task": "dereverb"},
+    )
+    assert r_batch.status_code == 200
+    payload = r_batch.json()
+    assert len(payload["batch_splits"]) >= 2
+    assert all(chunk["duration_sec"] <= 24.0 for chunk in payload["batch_splits"])
+    assert payload["undo_depth"] == len(payload["batch_splits"])
