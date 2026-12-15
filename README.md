@@ -2,7 +2,7 @@
 
 Local spoken-word and sung-lyric audio surgery workbench for Windows 11 and NVIDIA RTX 4090 GPUs, powered by [Tencent-Hunyuan/AuK](https://github.com/Tencent-Hunyuan/AuK) and `Qwen/Qwen2.5-Omni-3B`.
 
-![LinePatch Patched Workbench](docs/workbench_patched.png)
+![LinePatch Patched Workbench](https://raw.githubusercontent.com/Booyaka101/linepatch/v1.0.0/docs/workbench_patched.png)
 
 ## What It Solves
 
@@ -140,6 +140,16 @@ linepatch batch input.wav -s edits.json -o batch_patched.wav --report report.md 
 - **24 kHz model core:** AuK generates 24 kHz mono latents. LinePatch applies spectral tilt compensation, >12 kHz harmonic air extension, and LUFS matching when splicing back into 40/44.1/48 kHz recordings, though extreme acoustic differences can still be audible under critical studio monitoring.
 - **Shouting / screaming vocals (AuK Issue #23):** Both `AuK` and `AuK-Flash` flatten extreme shouting intensity and pitch elevation. LinePatch flags high-crest strained clips with an advisory banner so you can verify A/B output.
 
-## First Distribution Step
+## Development & Testing
 
-Tag `v1.0.0` on GitHub Releases and publish the pure-Python wheel (`twine upload dist/*`) to PyPI so users can install with `pip install linepatch` and test `linepatch patch` in under five minutes.
+Run the full test suite locally (requires CUDA + cached `AuK-Flash` and `Qwen2.5-Omni-3B` weights for the GPU smoke test):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/ -vv
+```
+
+Run the CPU-only unit, DSP, API, archive, spectrogram, and CLI checks without GPU weights:
+
+```bash
+pytest tests/ --ignore=tests/test_gpu_e2e.py -vv
+```
