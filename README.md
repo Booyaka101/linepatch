@@ -12,14 +12,14 @@ LinePatch aligns every word with `faster-whisper`, isolates a silence-padded win
 
 ## Features
 
-- **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo). Click any word or Shift-click a 1-10 word span.
+- **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo), or open a file directly with `linepatch ui input.wav`. Click any word or Shift-click a 1-10 word span, search transcripts cleanly, and follow the playhead while auditioning.
 - **Pause-bounded `<=24s` slicer & batch splits:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and runs sequential batch patching across all splits for acoustic/enhancement tasks (`--split-long` or UI button).
 - **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `Add nonverbal` (`breath`/`cough`/`laugh`/`sigh`), `De-reverb`, `Denoise`, and `Enhance speech`.
-- **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
-- **Two-take round-trip verification:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, and ranks candidates by target-span WER and context preservation.
-- **Bit-exact stereo preservation & HF air extension:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt, 12-19.5 kHz studio air synthesis (when source audio has >12 kHz air), and LUFS/RMS matching, performs a 35 ms equal-power raised-cosine crossfade, absorbs word-length deltas in adjacent pause silence to keep timeline duration exact, and leaves samples outside the edit window bit-exact.
-- **Interactive fine-trim handles:** Drag the green splice edge handles on the waveform or adjust `Start Trim`, `End Trim`, `Fade ms`, and `Air EQ %` sliders to re-splice instantaneously on CPU without re-running the GPU.
-- **Instant Spacebar A/B playback:** Synchronized WebAudio dual-buffer player flips live between Original (A) and Patched (B).
+- **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to projection-scaled AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
+- **Two-take round-trip verification & instant switching:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, ranks candidates by target-span WER, context preservation, and slot duration fit, and preloads takes for instant `1`/`2` A/B/C auditioning.
+- **Bit-exact stereo preservation, WSOLA time-fit & HF air extension:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt, 12-19.5 kHz studio air synthesis, and LUFS matching (preserving relative loudness for `Volume` edits), performs pitch- and formant-preserving stereo WSOLA timing adjustment plus a 35 ms equal-power raised-cosine crossfade, absorbs minor word deltas in adjacent pause silence, and leaves samples outside the edit window bit-exact.
+- **DAW timeline zoom, fine-trim & edit history:** Up to `64x` zoom (`Zoom Span`, wheel zoom, horizontal pan scrollbar, time ruler), draggable green splice edge handles with live ms readout, instant CPU fine-trim (`Apply Trim` or `[`/`]`), committed patch history with Undo (`Ctrl+Z`), Redo (`Ctrl+Shift+Z`), and Draft Discard.
+- **Instant A/B & Splice Loop playback:** Synchronized WebAudio dual-buffer player with `Space`/`B` live track flipping, `K` play/pause, `L` tight `Splice (±1.5s)` loop or full slice loop.
 - **Video-safe export:** Exports lossless `.wav`, `.flac`, `.mp3`, or re-muxes `.mp4`/`.mkv` video frames untouched via `ffmpeg -c:v copy`.
 - **Issue #23 shouting detector:** Measures clip RMS, crest factor, and strained upper-mid energy, surfacing an advisory banner when intense yelling approaches upstream AuK intensity limits.
 
@@ -83,22 +83,22 @@ linepatch doctor
 
 ```powershell
 linepatch
-# Or specify port / native window:
-linepatch ui --port 8450
-linepatch ui --desktop
+# Or preload a file / customize port / native window:
+linepatch ui examples/content_demo.wav
+linepatch ui --port 8450 --desktop
 ```
 
-1. Click **Load Media** and open a local `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv`.
-2. Click a word or Shift-click a 1-10 word span in the transcript.
+1. Click **Load Media** (or launch `linepatch ui <file>`) to open a local `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv`.
+2. Click a word or Shift-click a 1-10 word span in the transcript (use **Search transcript** or **Zoom Span** as needed).
 3. Choose an operation (`Replace`, `Rewrite Lyrics`, `Pitch`, `De-reverb`, etc.) and click **Patch Selected Span (2 Takes)**.
-4. Press `Space` during playback to flip live between **A · Original** and **B · Patched**, select the winning take, commit, and click **Export**.
+4. Toggle `L` for **Splice (±1.5s)** loop playback, press `Space` / `B` to flip between **A · Original** and **B · Patched**, `1` / `2` to compare preloaded candidate takes, `[` / `]` to nudge trim handles (`Shift` for end), `Commit Patch` (`Ctrl+Z` / `Ctrl+Shift+Z` to undo/redo), and click **Export**.
 
 ### Headless CLI (`linepatch patch`)
 
-Replace a spoken word in a local file and inspect JSON metrics:
+Replace a spoken word in a local file (add `--json` for structured output):
 
 ```powershell
-linepatch patch examples/content_demo.wav --span "victory" --replace "triumph" -o content_patched.wav --json
+linepatch patch examples/content_demo.wav --span "victory" --replace "triumph" -o content_patched.wav
 ```
 
 Observed output on an RTX 4090 (`40000 Hz`, 2ch stereo, `7.014s`):
@@ -111,10 +111,11 @@ Winner: Take #1 (seed=42, score=1.000, target_WER=0.00, LUFS=-35.0)
 Saved: content_patched.wav
 ```
 
-Vocal Mode lyric surgery on a singing recording:
+Vocal Mode lyric surgery on a singing recording, or take/offset overrides:
 
 ```powershell
 linepatch patch examples/vocal_demo.wav --span "rearview" --task lyric_edit --replace "like you" -o vocal_patched.wav
+linepatch patch examples/content_demo.wav --span "victory" --replace "triumph" --take 2 --seeds 42 119 --start-offset-ms -15 --fade-ms 50 -o fine.wav --json
 ```
 
 Other CLI task examples:

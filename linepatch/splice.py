@@ -264,6 +264,7 @@ def prepare_and_splice_patch(
     gen_sr: int,
     *,
     slice_start_sec: float,
+    slice_end_sec: float | None = None,
     orig_edit_start_sec: float,
     orig_edit_end_sec: float,
     gen_span_start_sec: float,
@@ -274,6 +275,9 @@ def prepare_and_splice_patch(
     post_pause_available_sec: float = 0.0,
     apply_eq: bool = True,
     eq_strength: float = 0.65,
+    apply_loudness_match: bool = True,
+    preserve_relative_loudness: bool = False,
+    replace_with_room_tone: bool = False,
     start_offset_ms: float = 0.0,
     end_offset_ms: float = 0.0,
 ) -> tuple[np.ndarray, SpliceMetrics]:
@@ -287,6 +291,41 @@ def prepare_and_splice_patch(
 
     orig_edit_start = max(0, min(orig_total, int(round(adj_orig_start_sec * orig_sr))))
     orig_edit_end = max(orig_edit_start + 1, min(orig_total, int(round(adj_orig_end_sec * orig_sr))))
+
+    # Reference context from the untouched surrounding slice (excluding edit span when wide enough).
+    slice_end_limit = slice_end_sec if slice_end_sec is not None else slice_start_sec + 24.0
+    slice_end_sample = min(orig_total, max(slice_start_sample, int(round(slice_end_limit * orig_sr))))
+    ref_left = orig_audio[:, slice_start_sample:orig_edit_start]
+    ref_right = orig_audio[:, orig_edit_end:slice_end_sample]
+    ref_parts = [p for p in (ref_left, ref_right) if p.shape[1] >= int(0.15 * orig_sr)]
+    ref_context = np.concatenate(ref_parts, axis=1) if ref_parts else orig_audio[:, orig_edit_start:orig_edit_end]
+
+    if replace_with_room_tone:
+        # Fixed-duration deletion: fill the removed slot with quiet room tone instead of amplifying tails.
+        target_samples = orig_edit_end - orig_edit_start
+        patch_ch = _room_tone_bed(ref_context, target_samples, orig_channels)
+        ref_lufs, _ = measure_lufs_and_rms(ref_context, orig_sr)
+        bed_lufs, _ = measure_lufs_and_rms(patch_ch, orig_sr)
+        return splice_patch_into_buffer(
+            orig_audio,
+            orig_sr,
+            patch_ch,
+            orig_edit_start,
+            orig_edit_end,
+            fade_ms=fade_ms,
+            preserve_duration=preserve_duration,
+            pre_pause_samples=int(round(pre_pause_available_sec * orig_sr)),
+            post_pause_samples=int(round(post_pause_available_sec * orig_sr)),
+            ref_context=ref_context,
+            ref_lufs=ref_lufs,
+            before_lufs=bed_lufs,
+            after_lufs=bed_lufs,
+            gain_db=0.0,
+            eq_applied=False,
+            hf_air_applied=False,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+        )
 
     gen_dur = len(gen_slice_24k) / float(gen_sr)
     adj_gen_start = max(0.0, min(gen_dur - 0.04, gen_span_start_sec + start_shift_sec))
@@ -320,13 +359,6 @@ def prepare_and_splice_patch(
         slot_sec = (orig_edit_end - orig_edit_start) / float(orig_sr) + pre_pause_available_sec + post_pause_available_sec
         patch_24k = _trim_dead_silence_ends(patch_24k, gen_sr, int(round(slot_sec * gen_sr)))
 
-    # Reference context from the untouched surrounding slice (excluding edit span when wide enough).
-    slice_end_sample = min(orig_total, slice_start_sample + int(round(24.0 * orig_sr)))
-    ref_left = orig_audio[:, slice_start_sample:orig_edit_start]
-    ref_right = orig_audio[:, orig_edit_end:slice_end_sample]
-    ref_parts = [p for p in (ref_left, ref_right) if p.shape[1] >= int(0.15 * orig_sr)]
-    ref_context = np.concatenate(ref_parts, axis=1) if ref_parts else orig_audio[:, orig_edit_start:orig_edit_end]
-
     # 1. Upsample mono patch from 24 kHz to source sample rate.
     patch_up = resample_audio(patch_24k[np.newaxis, :], gen_sr, orig_sr)[0]
 
@@ -341,8 +373,33 @@ def prepare_and_splice_patch(
             strength=eq_strength,
         )
 
-    # 3. LUFS / RMS loudness match.
-    patch_matched, ref_lufs, before_lufs, after_lufs, gain_db = match_loudness(patch_up, ref_context, orig_sr)
+    # 3. LUFS / RMS loudness match (or relative baseline calibration for volume edits).
+    if preserve_relative_loudness:
+        ref_lufs, _ = measure_lufs_and_rms(ref_context, orig_sr)
+        before_lufs, _ = measure_lufs_and_rms(patch_up, orig_sr)
+        gen_ctx_parts = [p for p in (gen_slice_24k[:gs_idx], gen_slice_24k[ge_idx:]) if p.size > 0]
+        gen_untreated = np.concatenate(gen_ctx_parts) if gen_ctx_parts else np.empty(0, dtype=np.float32)
+        if ref_parts and len(gen_untreated) >= int(0.25 * gen_sr):
+            gen_ctx_up = resample_audio(gen_untreated[np.newaxis, :], gen_sr, orig_sr)[0]
+            _, ref_lufs, _, _, gain_db = match_loudness(gen_ctx_up, ref_context, orig_sr)
+            scaled = patch_up.astype(np.float64) * float(10.0 ** (gain_db / 20.0))
+            peak = float(np.max(np.abs(scaled))) if scaled.size else 0.0
+            if peak > 0.96:
+                scaled *= 0.96 / peak
+            patch_matched = np.ascontiguousarray(scaled, dtype=np.float32)
+            after_lufs, _ = measure_lufs_and_rms(patch_matched, orig_sr)
+        else:
+            patch_matched = np.ascontiguousarray(patch_up, dtype=np.float32)
+            after_lufs = before_lufs
+            gain_db = 0.0
+    elif apply_loudness_match:
+        patch_matched, ref_lufs, before_lufs, after_lufs, gain_db = match_loudness(patch_up, ref_context, orig_sr)
+    else:
+        ref_lufs, _ = measure_lufs_and_rms(ref_context, orig_sr)
+        before_lufs, _ = measure_lufs_and_rms(patch_up, orig_sr)
+        patch_matched = np.ascontiguousarray(patch_up, dtype=np.float32)
+        after_lufs = before_lufs
+        gain_db = 0.0
 
     # 4. Project to source channel layout matching local stereo pan.
     if orig_channels == 1:

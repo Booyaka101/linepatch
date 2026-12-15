@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 export function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '00:00.00';
@@ -20,6 +20,73 @@ export default function TranscriptView({
   onApplySplit,
   onBatchSplit,
 }) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [matchCursor, setMatchCursor] = useState(0);
+
+  const transcriptBoxRef = useRef(null);
+  const wordRefs = useRef(new Map());
+  const lastScrolledIdxRef = useRef(-1);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const matchingIndices = useMemo(() => {
+    if (!normalizedQuery || !words?.length) return [];
+    const hits = [];
+    for (let i = 0; i < words.length; i += 1) {
+      if (words[i].text.toLowerCase().includes(normalizedQuery)) {
+        hits.push(i);
+      }
+    }
+    return hits;
+  }, [words, normalizedQuery]);
+
+  const matchSet = useMemo(() => new Set(matchingIndices), [matchingIndices]);
+
+  const playingIdx = useMemo(() => {
+    if (!words?.length) return -1;
+    for (let i = 0; i < words.length; i += 1) {
+      if (currentTime >= words[i].start && currentTime <= words[i].end) {
+        return i;
+      }
+    }
+    return -1;
+  }, [words, currentTime]);
+
+  const scrollWordIntoBox = (wordIdx) => {
+    const box = transcriptBoxRef.current;
+    const el = wordRefs.current.get(wordIdx);
+    if (!box || !el) return;
+    const boxRect = box.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const margin = 26;
+    if (elRect.top < boxRect.top + margin || elRect.bottom > boxRect.bottom - margin) {
+      const targetTop = el.offsetTop - box.clientHeight / 2 + el.offsetHeight / 2;
+      box.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+  };
+
+  useEffect(() => {
+    if (!followPlayhead || playingIdx < 0) return;
+    if (lastScrolledIdxRef.current === playingIdx) return;
+    lastScrolledIdxRef.current = playingIdx;
+    scrollWordIntoBox(playingIdx);
+  }, [followPlayhead, playingIdx]);
+
+  useEffect(() => {
+    setMatchCursor(0);
+    if (matchingIndices.length > 0) {
+      scrollWordIntoBox(matchingIndices[0]);
+    }
+  }, [normalizedQuery, matchingIndices]);
+
+  const jumpMatch = (step) => {
+    if (!matchingIndices.length) return;
+    const nextCursor = (matchCursor + step + matchingIndices.length) % matchingIndices.length;
+    setMatchCursor(nextCursor);
+    scrollWordIntoBox(matchingIndices[nextCursor]);
+  };
+
   if (!words || words.length === 0) {
     return (
       <section className="panel" aria-labelledby="transcript-heading">
@@ -51,6 +118,58 @@ export default function TranscriptView({
             {selectedCount} {selectedCount === 1 ? 'word' : 'words'} · [{formatTime(words[selection.start]?.start)} – {formatTime(words[selection.end]?.end)}]
           </span>
         )}
+      </div>
+
+      <div className="transcript-toolbar">
+        <div className="transcript-search-group">
+          <input
+            id="transcript-search-input"
+            type="search"
+            className="input transcript-search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && matchingIndices.length > 0) {
+                e.preventDefault();
+                jumpMatch(e.shiftKey ? -1 : 1);
+              }
+            }}
+            placeholder="Search transcript..."
+            aria-label="Search transcript words"
+          />
+          {normalizedQuery && (
+            <>
+              <span className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                {matchingIndices.length > 0
+                  ? `${matchCursor + 1}/${matchingIndices.length}`
+                  : '0 matches'}
+              </span>
+              {matchingIndices.length > 1 && (
+                <>
+                  <button type="button" className="btn" onClick={() => jumpMatch(-1)} aria-label="Previous search match">
+                    Prev
+                  </button>
+                  <button type="button" className="btn" onClick={() => jumpMatch(1)} aria-label="Next search match">
+                    Next
+                  </button>
+                </>
+              )}
+              <button type="button" className="btn" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                Clear
+              </button>
+            </>
+          )}
+        </div>
+
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', color: 'var(--text-muted)', cursor: 'pointer' }}>
+          <input
+            id="follow-playhead-toggle"
+            type="checkbox"
+            checked={followPlayhead}
+            onChange={(e) => setFollowPlayhead(e.target.checked)}
+          />
+          Follow Playhead
+        </label>
       </div>
 
       {selectedCount > 10 && (
@@ -89,15 +208,17 @@ export default function TranscriptView({
         </div>
       )}
 
-      <div className="transcript-box" role="region" aria-label="Word-aligned transcript">
+      <div ref={transcriptBoxRef} className="transcript-box" role="region" aria-label="Word-aligned transcript">
         {words.map((w, idx) => {
           const isSelected = selection && idx >= selection.start && idx <= selection.end;
           const isInContext =
             contextWindow &&
             w.end >= contextWindow.slice_start &&
             w.start <= contextWindow.slice_end;
-          const isPlayingWord = currentTime >= w.start && currentTime <= w.end;
+          const isPlayingWord = idx === playingIdx;
           const isDiffOld = activeEdit && diffStart !== undefined && idx >= diffStart && idx <= diffEnd;
+          const isMatch = normalizedQuery ? matchSet.has(idx) : false;
+          const isDimmed = Boolean(normalizedQuery && !isMatch);
 
           const prevWord = idx > 0 ? words[idx - 1] : null;
           const gap = prevWord ? w.start - prevWord.end : 0;
@@ -107,6 +228,8 @@ export default function TranscriptView({
             isInContext ? 'in-context' : '',
             isSelected ? 'selected' : '',
             isPlayingWord ? 'playing' : '',
+            isMatch ? 'search-match' : '',
+            isDimmed ? 'search-dim' : '',
             isDiffOld ? 'patched-old' : '',
           ]
             .filter(Boolean)
@@ -120,6 +243,10 @@ export default function TranscriptView({
                 </span>
               )}
               <button
+                ref={(node) => {
+                  if (node) wordRefs.current.set(idx, node);
+                  else wordRefs.current.delete(idx);
+                }}
                 type="button"
                 className={classes}
                 onClick={(e) => onSelectWord(idx, e.shiftKey)}

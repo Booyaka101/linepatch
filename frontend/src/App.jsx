@@ -5,16 +5,56 @@ import TranscriptView, { formatTime } from './components/TranscriptView.jsx';
 import SurgerySidebar from './components/SurgerySidebar.jsx';
 import { ExportDialog, LoadMediaDialog, ModelsDialog } from './components/Modals.jsx';
 
+const NONVERBAL_SINGULAR = {
+  breaths: 'breath',
+  coughs: 'cough',
+  laughs: 'laugh',
+  sighs: 'sigh',
+};
+
+const NONVERBAL_PLURAL = {
+  breath: 'breaths',
+  cough: 'coughs',
+  laugh: 'laughs',
+  sigh: 'sighs',
+};
+
+async function parseJsonResponse(res, fallbackMsg) {
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const message = data?.error || data?.detail || (text ? text.slice(0, 200) : '') || `${fallbackMsg} (${res.status})`;
+    const err = new Error(message);
+    err.details = data?.details;
+    throw err;
+  }
+  return data || {};
+}
+
 export default function App() {
   const engineRef = useRef(null);
   if (!engineRef.current) {
     engineRef.current = new ABPlaybackEngine();
   }
 
+  const autoLoadTriggeredRef = useRef(false);
+  const prevProjectIdRef = useRef(null);
+  const keyHandlerRef = useRef(null);
+
   const [health, setHealth] = useState(null);
   const [project, setProject] = useState(null);
   const [patchedPeaks, setPatchedPeaks] = useState(null);
   const [activeEdit, setActiveEdit] = useState(null);
+
+  const [whisperModel, setWhisperModel] = useState('small');
+  const [useWhisperX, setUseWhisperX] = useState(false);
 
   const [selection, setSelection] = useState(null);
   const [task, setTask] = useState('replace');
@@ -28,6 +68,7 @@ export default function App() {
   const [vocalMode, setVocalMode] = useState(false);
   const [modelVariant, setModelVariant] = useState('flash');
   const [preserveDuration, setPreserveDuration] = useState(true);
+  const [realignOnCommit, setRealignOnCommit] = useState(false);
   const [trimStartMs, setTrimStartMs] = useState(0);
   const [trimEndMs, setTrimEndMs] = useState(0);
   const [fadeMs, setFadeMs] = useState(35);
@@ -39,8 +80,10 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [playState, setPlayState] = useState({ isPlaying: false, activeTrack: 'A' });
   const [loopSlice, setLoopSlice] = useState(false);
+  const [loopMode, setLoopMode] = useState('splice');
   const [spacebarABMode, setSpacebarABMode] = useState(true);
   const [zoom, setZoom] = useState(1);
+  const [viewStartSec, setViewStartSec] = useState(0);
 
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState(null);
@@ -79,24 +122,93 @@ export default function App() {
   const words = project?.transcript?.words || [];
   const pauses = project?.transcript?.pauses || [];
 
+  const syncMetricsFromCandidate = useCallback((cand) => {
+    const m = cand?.splice_metrics;
+    if (!m) {
+      setTrimStartMs(0);
+      setTrimEndMs(0);
+      return;
+    }
+    setTrimStartMs(Math.round(m.start_offset_ms ?? 0));
+    setTrimEndMs(Math.round(m.end_offset_ms ?? 0));
+    if (typeof m.fade_ms === 'number') {
+      setFadeMs(Math.round(m.fade_ms));
+    }
+  }, []);
+
+  const preloadCandidateTakes = useCallback(async (projectId, editData) => {
+    if (!editData?.candidates?.length) return;
+    const engine = engineRef.current;
+    engine.clearCandidateBuffers();
+    const ts = Date.now();
+    const activeIdx = editData.selected_candidate_index ?? editData.candidates[0].index;
+
+    try {
+      await engine.loadCandidateBuffer(activeIdx, `/api/audio/${projectId}/candidate-${activeIdx}?t=${ts}`);
+      engine.activateCandidateBuffer(activeIdx, { switchTrack: true });
+    } catch {
+      await engine.loadTrack('B', `/api/audio/${projectId}/patched?t=${ts}`);
+      engine.setActiveTrack('B');
+    }
+
+    const others = editData.candidates.filter((c) => c.index !== activeIdx);
+    Promise.all(
+      others.map((c) =>
+        engine
+          .loadCandidateBuffer(c.index, `/api/audio/${projectId}/candidate-${c.index}?t=${ts}`)
+          .catch(() => null),
+      ),
+    );
+  }, []);
+
   const applyProjectPayload = useCallback(async (data) => {
+    const isNewProject = prevProjectIdRef.current !== data.project_id;
+    prevProjectIdRef.current = data.project_id;
+
     setProject(data);
     setPatchedPeaks(data.patched_peaks || data.original_peaks);
     setActiveEdit(data.current_edit || null);
     setErrorMsg(null);
-    if (data.transcript?.words?.length > 0) {
-      setSelection({ start: 0, end: 0 });
-    } else {
-      setSelection(null);
+
+    if (isNewProject) {
+      setZoom(1);
+      setViewStartSec(0);
     }
+
+    setSelection((prev) => {
+      const len = data.transcript?.words?.length || 0;
+      if (len === 0) return null;
+      if (prev && !isNewProject) {
+        const s = Math.max(0, Math.min(len - 1, prev.start));
+        const e = Math.max(s, Math.min(len - 1, prev.end));
+        return { start: s, end: e };
+      }
+      return { start: 0, end: 0 };
+    });
+
     const engine = engineRef.current;
     engine.pause();
-    await engine.loadTrack('A', `/api/audio/${data.project_id}/original?t=${Date.now()}`);
-    await engine.loadTrack('B', `/api/audio/${data.project_id}/patched?t=${Date.now()}`);
-    engine.setActiveTrack(data.current_edit ? 'B' : 'A');
-  }, []);
+    engine.clearCandidateBuffers();
 
-  const handleLoadPath = async (path, whisperModel, useWhisperX) => {
+    const ts = Date.now();
+    await engine.loadTrack('A', `/api/audio/${data.project_id}/original?t=${ts}`);
+
+    if (data.current_edit?.candidates?.length) {
+      const activeCand =
+        data.current_edit.candidates.find((c) => c.index === data.current_edit.selected_candidate_index) ||
+        data.current_edit.candidates[0];
+      syncMetricsFromCandidate(activeCand);
+      await preloadCandidateTakes(data.project_id, data.current_edit);
+    } else {
+      setTrimStartMs(0);
+      setTrimEndMs(0);
+      await engine.loadTrack('B', `/api/audio/${data.project_id}/patched?t=${ts}`);
+      engine.setActiveTrack((data.undo_depth || 0) > 0 ? 'B' : 'A');
+    }
+  }, [preloadCandidateTakes, syncMetricsFromCandidate]);
+
+  const handleLoadPath = useCallback(async (path, wm = 'small', wx = false) => {
+    autoLoadTriggeredRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(`Loading & transcribing ${path}...`);
@@ -104,10 +216,11 @@ export default function App() {
       const res = await fetch('/api/load', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path, whisper_model: whisperModel, use_whisperx: useWhisperX }),
+        body: JSON.stringify({ path, whisper_model: wm, use_whisperx: wx }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Load failed');
+      const data = await parseJsonResponse(res, 'Load failed');
+      setWhisperModel(wm);
+      setUseWhisperX(Boolean(wx));
       await applyProjectPayload(data);
       setLoadOpen(false);
       setStatusMsg(`Loaded ${data.media_info.filename} (${data.media_info.sample_rate} Hz, ${data.media_info.channels}ch)`);
@@ -116,20 +229,22 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [applyProjectPayload]);
 
-  const handleUploadFile = async (file, whisperModel, useWhisperX) => {
+  const handleUploadFile = async (file, wm, wx) => {
+    autoLoadTriggeredRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(`Uploading & transcribing ${file.name}...`);
     try {
       const form = new FormData();
       form.append('file', file);
-      form.append('whisper_model', whisperModel);
-      form.append('use_whisperx', String(useWhisperX));
+      form.append('whisper_model', wm);
+      form.append('use_whisperx', String(wx));
       const res = await fetch('/api/load-upload', { method: 'POST', body: form });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      const data = await parseJsonResponse(res, 'Upload failed');
+      setWhisperModel(wm);
+      setUseWhisperX(Boolean(wx));
       await applyProjectPayload(data);
       setLoadOpen(false);
       setStatusMsg(`Loaded ${data.media_info.filename}`);
@@ -140,6 +255,24 @@ export default function App() {
     }
   };
 
+  // Auto-load ?file=... query parameter on mount
+  useEffect(() => {
+    if (autoLoadTriggeredRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const urlFile = params.get('file');
+    if (urlFile && urlFile.trim()) {
+      handleLoadPath(urlFile.trim(), whisperModel, useWhisperX);
+    }
+  }, [handleLoadPath, whisperModel, useWhisperX]);
+
+  // Auto-load backend initial_file (e.g. `linepatch ui <file>`) if nothing loaded yet
+  useEffect(() => {
+    if (autoLoadTriggeredRef.current || project || busy) return;
+    if (health?.initial_file) {
+      handleLoadPath(health.initial_file, whisperModel, useWhisperX);
+    }
+  }, [health?.initial_file, project, busy, handleLoadPath, whisperModel, useWhisperX]);
+
   // Live preview of <=24s context window + COOKBOOK instruction
   useEffect(() => {
     if (!project || !selection) {
@@ -147,6 +280,7 @@ export default function App() {
       setPreviewError(null);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const res = await fetch('/api/preview-slice', {
@@ -167,6 +301,7 @@ export default function App() {
           }),
         });
         const data = await res.json();
+        if (cancelled) return;
         if (!res.ok) {
           setPreviewError(data.error || 'Invalid selection');
           if (data.details?.split_suggestions) {
@@ -184,23 +319,83 @@ export default function App() {
               estimated_gen_seconds: 0,
               instruction: '',
             });
+          } else {
+            setPreview(null);
           }
           return;
         }
         setPreview(data);
         setPreviewError(null);
       } catch (err) {
+        if (cancelled) return;
+        setPreview(null);
         setPreviewError(err.message);
       }
     }, 120);
-    return () => clearTimeout(timer);
-  }, [project, selection, task, newText, anchor, pitchSemitones, speedFactor, volumeDb, nonverbalTarget, words]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [project, selection, task, newText, anchor, pitchSemitones, speedFactor, volumeDb, nonverbalTarget, removeSide, words]);
 
-  // Keep loop window synced when toggle is enabled
+  const editWindow = useMemo(() => {
+    if (!activeEdit?.candidates?.length) return null;
+    const cand = activeEdit.candidates.find((c) => c.index === activeEdit.selected_candidate_index) || activeEdit.candidates[0];
+    const m = cand.splice_metrics;
+    const sr = m.source_sample_rate || 48000;
+    return {
+      startSec: m.fade_in_start_sample / sr,
+      endSec: m.fade_out_end_sample / sr,
+    };
+  }, [activeEdit]);
+
+  const activeLoopBounds = useMemo(() => {
+    const dur = project?.media_info?.duration_sec || engineRef.current.duration || 0;
+    if (loopMode === 'splice' && editWindow) {
+      const start = Math.max(0, editWindow.startSec - 1.5);
+      const end = dur > 0 ? Math.min(dur, editWindow.endSec + 1.5) : editWindow.endSec + 1.5;
+      return { start, end: Math.max(start + 0.1, end) };
+    }
+    if (preview?.context) {
+      return { start: preview.context.slice_start, end: preview.context.slice_end };
+    }
+    if (editWindow) {
+      const start = Math.max(0, editWindow.startSec - 1.5);
+      const end = dur > 0 ? Math.min(dur, editWindow.endSec + 1.5) : editWindow.endSec + 1.5;
+      return { start, end: Math.max(start + 0.1, end) };
+    }
+    return null;
+  }, [loopMode, editWindow, preview, project]);
+
+  // Keep loop window synced when toggle or bounds update
   useEffect(() => {
-    if (!preview?.context) return;
-    engineRef.current.setLoopWindow(loopSlice, preview.context.slice_start, preview.context.slice_end);
-  }, [loopSlice, preview]);
+    if (!activeLoopBounds) {
+      engineRef.current.setLoopWindow(false, 0, 0);
+      return;
+    }
+    engineRef.current.setLoopWindow(loopSlice, activeLoopBounds.start, activeLoopBounds.end);
+  }, [loopSlice, activeLoopBounds]);
+
+  // Keep zoomed waveform page synced with moving playhead during playback
+  const totalDuration = project?.original_peaks?.duration_sec || project?.media_info?.duration_sec || 0;
+  useEffect(() => {
+    if (!playState.isPlaying || zoom <= 1 || totalDuration <= 0) return;
+    const viewDur = totalDuration / zoom;
+    const maxStart = Math.max(0, totalDuration - viewDur);
+    if (currentTime < viewStartSec || currentTime > viewStartSec + viewDur) {
+      const next = Math.max(0, Math.min(maxStart, currentTime - viewDur * 0.15));
+      setViewStartSec(next);
+    }
+  }, [playState.isPlaying, currentTime, zoom, totalDuration, viewStartSec]);
+
+  const handleTaskChange = (nextTask) => {
+    setTask(nextTask);
+    if (nextTask === 'add_nonverbal' && NONVERBAL_SINGULAR[nonverbalTarget]) {
+      setNonverbalTarget(NONVERBAL_SINGULAR[nonverbalTarget]);
+    } else if (nextTask === 'remove_nonverbal' && NONVERBAL_PLURAL[nonverbalTarget]) {
+      setNonverbalTarget(NONVERBAL_PLURAL[nonverbalTarget]);
+    }
+  };
 
   const handleSelectWord = (idx, shiftKey) => {
     setSelection((prev) => {
@@ -213,7 +408,15 @@ export default function App() {
     });
     const w = words[idx];
     if (w) {
-      engineRef.current.seek(Math.max(0, w.start - 0.15));
+      const seekSec = Math.max(0, w.start - 0.15);
+      engineRef.current.seek(seekSec);
+      if (zoom > 1 && totalDuration > 0) {
+        const viewDur = totalDuration / zoom;
+        if (seekSec < viewStartSec || seekSec > viewStartSec + viewDur) {
+          const maxStart = Math.max(0, totalDuration - viewDur);
+          setViewStartSec(Math.max(0, Math.min(maxStart, seekSec - viewDur * 0.25)));
+        }
+      }
     }
   };
 
@@ -234,6 +437,9 @@ export default function App() {
     num_takes: 2,
     preserve_duration: preserveDuration,
     fade_ms: fadeMs,
+    eq_strength: eqStrength,
+    whisper_model: whisperModel,
+    use_whisperx: useWhisperX,
   });
 
   const handleRunPatch = async () => {
@@ -247,15 +453,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildEditBody()),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Patch failed');
+      const data = await parseJsonResponse(res, 'Patch failed');
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
+      if (typeof data.redo_depth === 'number') {
+        setProject((prev) => (prev ? { ...prev, redo_depth: data.redo_depth } : prev));
+      }
       setTrimStartMs(0);
       setTrimEndMs(0);
-      await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${Date.now()}`);
-      engineRef.current.setActiveTrack('B');
-      setStatusMsg('Patch complete! Press Spacebar to toggle A/B (Original vs Patched) during playback.');
+      await preloadCandidateTakes(project.project_id, data.edit);
+      setStatusMsg('Patch complete! Press Spacebar or B to toggle A/B (Original vs Patched) during playback.');
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -268,23 +475,32 @@ export default function App() {
     setBusy(true);
     setErrorMsg(null);
     try {
+      const targetIdx = activeEdit.selected_candidate_index;
       const res = await fetch('/api/resplice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           project_id: project.project_id,
-          candidate_index: activeEdit.selected_candidate_index,
+          candidate_index: targetIdx,
           start_offset_ms: overrideStartMs,
           end_offset_ms: overrideEndMs,
           fade_ms: fadeMs,
           eq_strength: eqStrength,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Resplice failed');
+      const data = await parseJsonResponse(res, 'Resplice failed');
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
-      await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${Date.now()}`);
+
+      const engine = engineRef.current;
+      const ts = Date.now();
+      const keepB = engine.activeTrack === 'B';
+      try {
+        await engine.loadCandidateBuffer(targetIdx, `/api/audio/${project.project_id}/candidate-${targetIdx}?t=${ts}`);
+        engine.activateCandidateBuffer(targetIdx, { switchTrack: keepB });
+      } catch {
+        await engine.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${ts}`);
+      }
       setStatusMsg(`Re-spliced edges (${overrideStartMs}ms / ${overrideEndMs}ms, fade ${fadeMs}ms).`);
     } catch (err) {
       setErrorMsg(err.message);
@@ -304,8 +520,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildEditBody()),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Batch split failed');
+      const data = await parseJsonResponse(res, 'Batch split failed');
       await applyProjectPayload(data);
       setStatusMsg(`Applied ${data.batch_splits?.length || 0} pause-bounded chunks sequentially.`);
     } catch (err) {
@@ -317,19 +532,37 @@ export default function App() {
 
   const handleSelectCandidate = async (idx) => {
     if (!project) return;
+    const preCand = activeEdit?.candidates?.find((c) => c.index === idx);
+    if (preCand) {
+      syncMetricsFromCandidate(preCand);
+    }
+    const swappedInstant = engineRef.current.activateCandidateBuffer(idx, { switchTrack: true });
+
     setBusy(true);
+    setErrorMsg(null);
     try {
       const res = await fetch('/api/audition', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project_id: project.project_id, candidate_index: idx }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed selecting candidate');
+      const data = await parseJsonResponse(res, 'Failed selecting candidate');
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
-      await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${Date.now()}`);
-      engineRef.current.setActiveTrack('B');
+      const cand = data.edit?.candidates?.find((c) => c.index === idx);
+      if (cand) {
+        syncMetricsFromCandidate(cand);
+      }
+      if (!swappedInstant) {
+        const ts = Date.now();
+        try {
+          await engineRef.current.loadCandidateBuffer(idx, `/api/audio/${project.project_id}/candidate-${idx}?t=${ts}`);
+          engineRef.current.activateCandidateBuffer(idx, { switchTrack: true });
+        } catch {
+          await engineRef.current.loadTrack('B', `/api/audio/${project.project_id}/patched?t=${ts}`);
+          engineRef.current.setActiveTrack('B');
+        }
+      }
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -340,16 +573,40 @@ export default function App() {
   const handleCommit = async () => {
     if (!project) return;
     setBusy(true);
+    setErrorMsg(null);
+    if (realignOnCommit) {
+      setStatusMsg('Committing patch & re-aligning transcript...');
+    }
     try {
       const res = await fetch('/api/commit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project_id: project.project_id, realign: false }),
+        body: JSON.stringify({
+          project_id: project.project_id,
+          realign: realignOnCommit,
+          whisper_model: whisperModel,
+          use_whisperx: useWhisperX,
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Commit failed');
+      const data = await parseJsonResponse(res, 'Commit failed');
       await applyProjectPayload(data);
-      setStatusMsg('Committed patch to working timeline.');
+      setStatusMsg(realignOnCommit ? 'Committed patch & re-aligned transcript.' : 'Committed patch to working timeline.');
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiscardDraft = async () => {
+    if (!project || !activeEdit) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/discard/${project.project_id}`, { method: 'POST' });
+      const data = await parseJsonResponse(res, 'Discard draft failed');
+      await applyProjectPayload(data);
+      setStatusMsg('Discarded pending draft without changing commit history.');
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -360,12 +617,28 @@ export default function App() {
   const handleUndo = async () => {
     if (!project) return;
     setBusy(true);
+    setErrorMsg(null);
     try {
       const res = await fetch(`/api/undo/${project.project_id}`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Undo failed');
+      const data = await parseJsonResponse(res, 'Undo failed');
       await applyProjectPayload(data);
       setStatusMsg('Reverted last edit.');
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRedo = async () => {
+    if (!project) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/redo/${project.project_id}`, { method: 'POST' });
+      const data = await parseJsonResponse(res, 'Redo failed');
+      await applyProjectPayload(data);
+      setStatusMsg('Re-applied undone edit.');
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -384,12 +657,11 @@ export default function App() {
         body: JSON.stringify({ project_id: project.project_id, format, output_path: outputPath }),
       });
       if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.error || 'Export failed');
+        await parseJsonResponse(res, 'Export failed');
       }
       if (outputPath) {
-        const data = await res.json();
-        setStatusMsg(`Exported ${data.format.toUpperCase()} to ${data.exported_path}`);
+        const data = await parseJsonResponse(res, 'Export failed');
+        setStatusMsg(`Exported ${(data.format || format).toUpperCase()} to ${data.exported_path}`);
       } else {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
@@ -409,50 +681,175 @@ export default function App() {
   };
 
   const handleDownloadModels = async (variant, includeBase) => {
-    await fetch('/api/models/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ variant, include_base: includeBase }),
-    });
-    fetchHealth();
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/models/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ variant, include_base: includeBase }),
+      });
+      await parseJsonResponse(res, 'Model download request failed');
+      await fetchHealth();
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
   };
 
-  // Global keyboard shortcuts for instant Spacebar A/B playback
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      const tag = e.target?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
+  const handleZoomStep = (direction) => {
+    const levels = [1, 2, 4, 8, 16, 32, 64];
+    let nextZoom = zoom;
+    if (direction > 0) {
+      nextZoom = levels.find((l) => l > zoom + 0.05) ?? 64;
+    } else {
+      nextZoom = [...levels].reverse().find((l) => l < zoom - 0.05) ?? 1;
+    }
+    if (totalDuration <= 0) {
+      setZoom(nextZoom);
+      setViewStartSec(0);
+      return;
+    }
+    const curViewDur = totalDuration / Math.max(1, zoom);
+    const curCenter = viewStartSec + curViewDur / 2;
+    const playheadInView = currentTime >= viewStartSec && currentTime <= viewStartSec + curViewDur;
+    const anchorSec = playheadInView ? currentTime : curCenter;
+    const nextViewDur = totalDuration / nextZoom;
+    const maxStart = Math.max(0, totalDuration - nextViewDur);
+    setZoom(nextZoom);
+    setViewStartSec(Math.max(0, Math.min(maxStart, anchorSec - nextViewDur / 2)));
+  };
+
+  const handleZoomSpan = () => {
+    if (totalDuration <= 0) return;
+    let targetStart = 0;
+    let targetEnd = totalDuration;
+    if (editWindow) {
+      const pad = Math.max(0.35, (editWindow.endSec - editWindow.startSec) * 0.35);
+      targetStart = Math.max(0, editWindow.startSec - pad);
+      targetEnd = Math.min(totalDuration, editWindow.endSec + pad);
+    } else if (preview?.context) {
+      targetStart = Math.max(0, preview.context.slice_start);
+      targetEnd = Math.min(totalDuration, preview.context.slice_end);
+    } else if (selection && words.length) {
+      targetStart = Math.max(0, (words[selection.start]?.start || 0) - 0.8);
+      targetEnd = Math.min(totalDuration, (words[selection.end]?.end || totalDuration) + 0.8);
+    }
+    const spanDur = Math.max(0.25, targetEnd - targetStart);
+    const nextZoom = Math.max(1, Math.min(64, Math.round((totalDuration / spanDur) * 10) / 10));
+    const nextViewDur = totalDuration / nextZoom;
+    const maxStart = Math.max(0, totalDuration - nextViewDur);
+    const center = (targetStart + targetEnd) / 2;
+    setZoom(nextZoom);
+    setViewStartSec(Math.max(0, Math.min(maxStart, center - nextViewDur / 2)));
+  };
+
+  // Global DAW keyboard shortcuts (preserves natural Tab navigation & control Space activation)
+  keyHandlerRef.current = (e) => {
+    if (loadOpen || exportOpen || modelsOpen) return;
+
+    const el = e.target;
+    const tag = el?.tagName?.toLowerCase();
+    const isTextField =
+      tag === 'input' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      Boolean(el?.isContentEditable);
+    if (isTextField) return;
+
+    const engine = engineRef.current;
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (e.code === 'KeyZ' && !e.shiftKey) {
+        if (project && !busy && (project.undo_depth || 0) > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
         return;
       }
-      if (e.code === 'Space' && project) {
-        e.preventDefault();
-        const engine = engineRef.current;
-        if (spacebarABMode && engine.isPlaying && engine.bufferB) {
-          engine.toggleAB();
-        } else if (engine.isPlaying) {
-          engine.pause();
-        } else {
-          engine.play();
+      if ((e.code === 'KeyZ' && e.shiftKey) || (e.code === 'KeyY' && !e.shiftKey)) {
+        if (project && !busy && (project.redo_depth || 0) > 0) {
+          e.preventDefault();
+          handleRedo();
         }
-      } else if (e.code === 'Tab' && project && engineRef.current.bufferB) {
-        e.preventDefault();
-        engineRef.current.toggleAB();
+        return;
       }
-    };
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.code === 'Space') {
+      const isInteractiveControl =
+        tag === 'button' ||
+        tag === 'a' ||
+        tag === 'summary' ||
+        Boolean(el?.closest?.('button, a, summary, [role="button"]'));
+      if (isInteractiveControl) return;
+      if (!project) return;
+      e.preventDefault();
+      if (spacebarABMode && engine.isPlaying && engine.bufferB) {
+        engine.toggleAB();
+      } else if (engine.isPlaying) {
+        engine.pause();
+      } else {
+        engine.play();
+      }
+      return;
+    }
+
+    if (e.code === 'KeyB' || e.code === 'Backslash') {
+      if (project && engine.bufferB) {
+        e.preventDefault();
+        engine.toggleAB();
+      }
+      return;
+    }
+
+    if (e.code === 'KeyK') {
+      if (project) {
+        e.preventDefault();
+        if (engine.isPlaying) engine.pause();
+        else engine.play();
+      }
+      return;
+    }
+
+    if (e.code === 'KeyL') {
+      if (project && activeLoopBounds) {
+        e.preventDefault();
+        setLoopSlice((v) => !v);
+      }
+      return;
+    }
+
+    if (e.code === 'Digit1' || e.code === 'Digit2') {
+      const targetIdx = e.code === 'Digit1' ? 0 : 1;
+      if (activeEdit?.candidates?.some((c) => c.index === targetIdx) && !busy) {
+        e.preventDefault();
+        handleSelectCandidate(targetIdx);
+      }
+      return;
+    }
+
+    if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+      if (activeEdit && !busy) {
+        e.preventDefault();
+        const delta = e.code === 'BracketLeft' ? -5 : 5;
+        const nextStart = e.shiftKey ? trimStartMs : Math.max(-80, Math.min(80, trimStartMs + delta));
+        const nextEnd = e.shiftKey ? Math.max(-80, Math.min(80, trimEndMs + delta)) : trimEndMs;
+        if (nextStart !== trimStartMs || nextEnd !== trimEndMs) {
+          setTrimStartMs(nextStart);
+          setTrimEndMs(nextEnd);
+          handleResplice(nextStart, nextEnd);
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e) => keyHandlerRef.current?.(e);
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [project, spacebarABMode]);
-
-  const editWindow = useMemo(() => {
-    if (!activeEdit?.candidates?.length) return null;
-    const cand = activeEdit.candidates.find((c) => c.index === activeEdit.selected_candidate_index) || activeEdit.candidates[0];
-    const m = cand.splice_metrics;
-    const sr = m.source_sample_rate || 48000;
-    return {
-      startSec: m.fade_in_start_sample / sr,
-      endSec: m.fade_out_end_sample / sr,
-    };
-  }, [activeEdit]);
+  }, []);
 
   const shoutingBanner =
     activeEdit?.intensity?.shouting_advisory
@@ -463,6 +860,7 @@ export default function App() {
 
   const modelsReady = Boolean(health?.models?.ready_for_flash);
   const gpuReady = Boolean(health?.gpu?.cuda_available);
+  const filenameStem = project ? project.media_info.filename.replace(/\.[^.]+$/, '') : '';
 
   return (
     <div className="app-shell">
@@ -528,14 +926,35 @@ export default function App() {
                   {project ? `${project.media_info.filename} · ${project.media_info.sample_rate} Hz · ${project.media_info.channels}ch` : 'Waveform Monitor'}
                 </h2>
               </div>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                <button type="button" className="btn" onClick={() => setZoom((z) => Math.max(1, z / 2))} disabled={zoom <= 1}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handleZoomSpan}
+                  disabled={!project || (!editWindow && !preview?.context && !selection)}
+                  title="Snap zoom to active splice or context span"
+                >
+                  Zoom Span
+                </button>
+                {zoom > 1 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setZoom(1);
+                      setViewStartSec(0);
+                    }}
+                  >
+                    1x
+                  </button>
+                )}
+                <button type="button" className="btn" onClick={() => handleZoomStep(-1)} disabled={zoom <= 1}>
                   Zoom -
                 </button>
                 <span className="mono" style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                   {zoom}x
                 </span>
-                <button type="button" className="btn" onClick={() => setZoom((z) => Math.min(16, z * 2))} disabled={!project || zoom >= 16}>
+                <button type="button" className="btn" onClick={() => handleZoomStep(1)} disabled={!project || zoom >= 64}>
                   Zoom +
                 </button>
               </div>
@@ -550,7 +969,12 @@ export default function App() {
               editWindow={editWindow}
               pauses={pauses}
               zoom={zoom}
+              viewStartSec={viewStartSec}
+              trimStartMs={trimStartMs}
+              trimEndMs={trimEndMs}
               onSeek={(sec) => engineRef.current.seek(sec)}
+              onZoomChange={setZoom}
+              onViewStartChange={setViewStartSec}
               onTrimEdges={(which, deltaMs) => {
                 const nextStart = which === 'start' ? Math.max(-80, Math.min(80, trimStartMs + deltaMs)) : trimStartMs;
                 const nextEnd = which === 'end' ? Math.max(-80, Math.min(80, trimEndMs + deltaMs)) : trimEndMs;
@@ -561,7 +985,7 @@ export default function App() {
             />
 
             <div className="transport-bar">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -577,14 +1001,24 @@ export default function App() {
                   <input
                     type="checkbox"
                     checked={loopSlice}
-                    disabled={!preview?.context}
+                    disabled={!activeLoopBounds}
                     onChange={(e) => setLoopSlice(e.target.checked)}
                   />
                   Loop Slice
                 </label>
+                <select
+                  aria-label="Loop window mode"
+                  className="select loop-select"
+                  value={loopMode}
+                  disabled={!project}
+                  onChange={(e) => setLoopMode(e.target.value)}
+                >
+                  <option value="splice">Splice (±1.5s)</option>
+                  <option value="slice">Context Slice</option>
+                </select>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
                   <input
                     type="checkbox"
@@ -614,6 +1048,15 @@ export default function App() {
                 </div>
               </div>
             </div>
+
+            <div className="kbd-bar" aria-label="Keyboard shortcuts">
+              <span><kbd>Space</kbd> / <kbd>B</kbd> A/B Flip</span>
+              <span><kbd>K</kbd> Play/Pause</span>
+              <span><kbd>L</kbd> Loop</span>
+              <span><kbd>1</kbd>/<kbd>2</kbd> Take</span>
+              <span><kbd>[</kbd>/<kbd>]</kbd> Trim Start (<kbd>Shift</kbd> End)</span>
+              <span><kbd>Ctrl+Z</kbd> Undo / <kbd>Ctrl+Shift+Z</kbd> Redo</span>
+            </div>
           </section>
 
           <TranscriptView
@@ -634,7 +1077,7 @@ export default function App() {
         <SurgerySidebar
           hasProject={Boolean(project)}
           task={task}
-          onTaskChange={setTask}
+          onTaskChange={handleTaskChange}
           newText={newText}
           onNewTextChange={setNewText}
           anchor={anchor}
@@ -671,8 +1114,14 @@ export default function App() {
           onRunPatch={handleRunPatch}
           onSelectCandidate={handleSelectCandidate}
           onCommit={handleCommit}
+          onDiscardDraft={handleDiscardDraft}
           onUndo={handleUndo}
+          onRedo={handleRedo}
           undoDepth={project?.undo_depth || 0}
+          redoDepth={project?.redo_depth || 0}
+          realignOnCommit={realignOnCommit}
+          onRealignOnCommitChange={setRealignOnCommit}
+          history={project?.history || []}
         />
       </main>
 
@@ -687,9 +1136,10 @@ export default function App() {
       <ExportDialog
         open={exportOpen}
         hasVideo={Boolean(project?.media_info?.has_video)}
+        filenameStem={filenameStem}
         defaultFilename={
-          project
-            ? `${project.media_info.filename.replace(/\.[^.]+$/, '')}_patched.wav`
+          filenameStem
+            ? `${filenameStem}_patched.wav`
             : 'patched.wav'
         }
         onClose={() => setExportOpen(false)}

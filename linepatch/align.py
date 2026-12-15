@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import re
@@ -154,6 +155,38 @@ def _get_whisper_model(model_size: str, device: str, compute_type: str):
 
             _MODEL_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute_type)
         return _MODEL_CACHE[key]
+
+
+def _is_cuda_cache_key(key: Any) -> bool:
+    if isinstance(key, tuple) and len(key) >= 2:
+        device = str(key[1]).strip().lower()
+        return device == "cuda" or device.startswith("cuda:") or ":cuda" in device
+    key_str = str(key).strip().lower()
+    return key_str == "cuda" or key_str.startswith("cuda:") or ":cuda" in key_str
+
+
+def release_whisper_cuda_models() -> int:
+    """Evict CUDA-resident faster-whisper models from cache to free GPU VRAM before AuK loads."""
+    evicted: list[Any] = []
+    with _MODEL_LOCK:
+        cuda_keys = [key for key in _MODEL_CACHE if _is_cuda_cache_key(key)]
+        for key in cuda_keys:
+            evicted.append(_MODEL_CACHE.pop(key, None))
+
+    evicted_count = len(evicted)
+    evicted.clear()
+    if evicted_count == 0:
+        return 0
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return evicted_count
 
 
 def _resolve_whisper_device(requested: str) -> tuple[str, str]:

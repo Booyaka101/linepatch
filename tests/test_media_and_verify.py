@@ -155,3 +155,186 @@ def test_locate_non_content_span_uses_word_midpoint():
         expected_target="biggest victory",
     )
     assert extracted == "biggest victory"
+
+
+def test_locate_remove_bounds_and_non_content_anchors():
+    from linepatch.align import ContextWindow, WordToken
+    from linepatch.auk_bridge import CandidateTake
+    from linepatch.models import separate_vocals_and_accompaniment
+    from linepatch.verify import locate_span_in_transcript, verify_and_rank_candidates
+
+    words = [
+        WordToken(0, "the", 0.1, 0.35),
+        WordToken(1, "quick", 0.4, 0.7),
+        WordToken(2, "brown", 0.75, 1.05),
+        WordToken(3, "fox", 1.1, 1.45),
+    ]
+    ctx_start = ContextWindow(
+        slice_start=0.0,
+        slice_end=2.0,
+        span_start=0.1,
+        span_end=0.35,
+        edit_start_in_slice=0.1,
+        edit_end_in_slice=0.35,
+        selected_words=words[0:1],
+        prefix_words=[],
+        suffix_words=words[1:],
+        selected_text="the",
+        context_transcript="the quick brown fox",
+        pre_pause_available=0.0,
+        post_pause_available=0.05,
+        word_count=1,
+        exceeds_word_guideline=False,
+        needs_phrase_split=False,
+        split_suggestions=[],
+    )
+    gen_removed_start = [
+        WordToken(0, "quick", 0.1, 0.4),
+        WordToken(1, "brown", 0.45, 0.75),
+        WordToken(2, "fox", 0.8, 1.15),
+    ]
+    _, _, extracted_start = locate_span_in_transcript(
+        gen_removed_start,
+        ctx_start,
+        2.0,
+        1.5,
+        task="remove",
+        expected_target="",
+    )
+    assert extracted_start == ""
+
+    # Missed suffix anchor must not grab trailing surviving words during remove
+    ctx_mid = ContextWindow(
+        slice_start=0.0,
+        slice_end=2.0,
+        span_start=0.75,
+        span_end=1.05,
+        edit_start_in_slice=0.75,
+        edit_end_in_slice=1.05,
+        selected_words=words[2:3],
+        prefix_words=words[0:2],
+        suffix_words=[WordToken(3, "kangaroo", 1.1, 1.45)],
+        selected_text="brown",
+        context_transcript="the quick brown kangaroo",
+        pre_pause_available=0.05,
+        post_pause_available=0.05,
+        word_count=1,
+        exceeds_word_guideline=False,
+        needs_phrase_split=False,
+        split_suggestions=[],
+    )
+    gen_removed_mid_miss_suffix = [
+        WordToken(0, "the", 0.1, 0.3),
+        WordToken(1, "quick", 0.35, 0.65),
+        WordToken(2, "fox", 0.75, 1.05),
+        WordToken(3, "ran", 1.1, 1.4),
+    ]
+    _, _, extracted_mid = locate_span_in_transcript(
+        gen_removed_mid_miss_suffix,
+        ctx_mid,
+        2.0,
+        1.5,
+        task="remove",
+        expected_target="",
+    )
+    assert extracted_mid == ""
+
+    # Duplicate word before matched prefix must not capture earlier occurrence in anchor fallback
+    words_dup = [
+        WordToken(0, "win", 0.1, 0.35),
+        WordToken(1, "or", 0.4, 0.55),
+        WordToken(2, "lose", 0.6, 0.9),
+        WordToken(3, "later", 0.95, 1.3),
+    ]
+    ctx_dup = ContextWindow(
+        slice_start=0.0,
+        slice_end=2.0,
+        span_start=0.6,
+        span_end=0.9,
+        edit_start_in_slice=0.6,
+        edit_end_in_slice=0.9,
+        selected_words=[words_dup[2]],
+        prefix_words=words_dup[0:2],
+        suffix_words=[words_dup[3]],
+        selected_text="lose",
+        context_transcript="win or lose later",
+        pre_pause_available=0.0,
+        post_pause_available=0.0,
+        word_count=1,
+        exceeds_word_guideline=False,
+        needs_phrase_split=False,
+        split_suggestions=[],
+    )
+    gen_dup = [
+        WordToken(0, "win", 0.1, 0.3),
+        WordToken(1, "extra", 0.32, 0.5),
+        WordToken(2, "or", 0.52, 0.7),
+        WordToken(3, "win", 0.75, 1.05),
+        WordToken(4, "soon", 1.1, 1.4),
+    ]
+    s_dup, e_dup, ext_dup = locate_span_in_transcript(
+        gen_dup,
+        ctx_dup,
+        2.0,
+        1.6,
+        task="replace",
+        expected_target="win",
+    )
+    assert ext_dup == "win"
+    assert s_dup >= 0.70
+
+    # Verify add_nonverbal extends span onto the insertion side gap
+    ctx_nv = ContextWindow(
+        slice_start=0.0,
+        slice_end=3.0,
+        span_start=0.80,
+        span_end=1.30,
+        edit_start_in_slice=0.80,
+        edit_end_in_slice=1.30,
+        selected_words=[WordToken(1, "victory", 0.80, 1.30)],
+        prefix_words=[WordToken(0, "the", 0.20, 0.45)],
+        suffix_words=[WordToken(2, "is", 1.35, 1.65)],
+        selected_text="victory",
+        context_transcript="the victory is",
+        pre_pause_available=0.1,
+        post_pause_available=0.05,
+        word_count=1,
+        exceeds_word_guideline=False,
+        needs_phrase_split=False,
+        split_suggestions=[],
+    )
+    gen_nv = [
+        WordToken(0, "the", 0.20, 0.45),
+        WordToken(1, "victory", 1.10, 1.55),
+        WordToken(2, "is", 1.60, 1.90),
+    ]
+    nv_s, nv_e, nv_txt = locate_span_in_transcript(
+        gen_nv,
+        ctx_nv,
+        3.0,
+        3.2,
+        task="add_nonverbal",
+        expected_target="victory",
+        remove_side="before",
+    )
+    assert nv_txt == "victory"
+    assert nv_s <= 0.55 and nv_e >= 1.55
+
+    # Verify AuK fallback vocal subtraction uses projection scaling
+    import linepatch.models as models_mod
+
+    sr = 24000
+    t = np.arange(sr, dtype=np.float32) / sr
+    true_vox = (0.3 * np.sin(2 * np.pi * 240 * t)).astype(np.float32)
+    true_inst = (0.15 * np.sin(2 * np.pi * 660 * t)).astype(np.float32)
+    mix = np.stack([true_vox + true_inst, true_vox + true_inst], axis=0)
+    orig_runner = models_mod.run_serialized_auk
+    try:
+        models_mod.run_serialized_auk = lambda *a, **kw: (true_vox * 0.5, 24000)
+        vox_out, inst_out, backend = separate_vocals_and_accompaniment(mix, sr, prefer_backend="auk")
+    finally:
+        models_mod.run_serialized_auk = orig_runner
+    assert backend == "auk:separate_vocals"
+    assert np.allclose(inst_out[0], true_inst, atol=1e-3)
+    assert np.allclose(vox_out[0], true_vox, atol=1e-3)
+    _ = verify_and_rank_candidates, CandidateTake

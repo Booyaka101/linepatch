@@ -15,6 +15,7 @@ import numpy as np
 from linepatch.align import (
     ContextWindow,
     TranscriptResult,
+    WordToken,
     compute_context_window,
     detect_pauses,
     find_words_for_phrase,
@@ -123,8 +124,10 @@ class ProjectSession:
     transcript: TranscriptResult
     intensity: IntensityReport
     undo_stack: list[tuple[np.ndarray, TranscriptResult]] = field(default_factory=list)
+    redo_stack: list[tuple[np.ndarray, TranscriptResult, dict[str, Any]]] = field(default_factory=list)
     current_edit: EditRecord | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
+    audio_cache: dict[tuple[str, int], bytes] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -132,6 +135,31 @@ class ProjectSession:
         if self.current_edit is not None:
             return self.current_edit.active_candidate.patched_audio
         return self.working_audio
+
+    def _invalidate_audio_cache(self, *, keep_original: bool = True) -> None:
+        if keep_original:
+            self.audio_cache = {k: v for k, v in self.audio_cache.items() if k[0] == "original"}
+        else:
+            self.audio_cache.clear()
+
+    def get_cached_wav(self, variant_key: str, audio_arr: np.ndarray, sr: int) -> bytes:
+        """Return cached PCM_16 WAV bytes for `(variant_key, id(audio_arr))` with a 6-entry LRU cap."""
+        from linepatch.media import encode_wav_bytes
+
+        key = (variant_key, id(audio_arr))
+        with self.lock:
+            cached = self.audio_cache.pop(key, None)
+            if cached is not None:
+                self.audio_cache[key] = cached
+                return cached
+        wav_bytes = encode_wav_bytes(audio_arr, sr, subtype="PCM_16")
+        with self.lock:
+            self.audio_cache.pop(key, None)
+            while len(self.audio_cache) >= 6:
+                oldest = next(iter(self.audio_cache))
+                self.audio_cache.pop(oldest, None)
+            self.audio_cache[key] = wav_bytes
+        return wav_bytes
 
     def to_load_payload(self) -> dict[str, Any]:
         return {
@@ -144,25 +172,37 @@ class ProjectSession:
             "has_pending_edit": self.current_edit is not None,
             "current_edit": self.current_edit.to_dict() if self.current_edit else None,
             "undo_depth": len(self.undo_stack),
+            "redo_depth": len(self.redo_stack),
             "history": self.history,
         }
 
 
 class ProjectStore:
-    """Thread-safe in-memory workbench session store."""
+    """Thread-safe in-memory workbench session store with bounded LRU capacity."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = 8) -> None:
         self._sessions: dict[str, ProjectSession] = {}
+        self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.Lock()
 
     def create_session(self, session: ProjectSession) -> ProjectSession:
         with self._lock:
+            self._sessions.pop(session.project_id, None)
             self._sessions[session.project_id] = session
+            while len(self._sessions) > self._max_sessions:
+                oldest_id = next(iter(self._sessions))
+                if oldest_id == session.project_id:
+                    break
+                evicted = self._sessions.pop(oldest_id, None)
+                if evicted is not None:
+                    evicted.audio_cache.clear()
         return session
 
     def get(self, project_id: str) -> ProjectSession:
         with self._lock:
-            sess = self._sessions.get(project_id)
+            sess = self._sessions.pop(project_id, None)
+            if sess is not None:
+                self._sessions[project_id] = sess
         if sess is None:
             raise KeyError(f"Unknown project session '{project_id}'.")
         return sess
@@ -198,6 +238,79 @@ def load_project(
     )
 
 
+def _resolve_task_anchor(
+    task: EditTask,
+    ctx: ContextWindow,
+    anchor: str | None,
+    remove_side: str | None,
+) -> tuple[str | None, str | None]:
+    """Resolve implicit task anchors cleanly so preview and execution never diverge."""
+    explicit = (anchor or "").strip()
+    if explicit:
+        return explicit, remove_side
+    if task in {"insert_before", "insert_after", "add_nonverbal"}:
+        return ctx.selected_text, remove_side
+    if task == "remove":
+        if remove_side == "after":
+            resolved = ctx.prefix_words[-1].text if ctx.prefix_words else None
+        else:
+            resolved = ctx.suffix_words[0].text if ctx.suffix_words else None
+        return resolved, (remove_side if resolved is not None else None)
+    return ctx.selected_text, remove_side
+
+
+def _prepare_edit_plan(
+    audio: np.ndarray,
+    sr: int,
+    transcript: TranscriptResult,
+    *,
+    start_word_idx: int,
+    end_word_idx: int,
+    task: EditTask,
+    new_text: str | None = None,
+    anchor: str | None = None,
+    remove_side: str | None = None,
+    pitch_semitones: int | None = None,
+    speed_factor: float | None = None,
+    volume_db: int | None = None,
+    nonverbal_target: str | None = None,
+) -> tuple[ContextWindow, str, float, IntensityReport]:
+    """Compute context bounds, AuK instruction, target duration, and shouting advisory."""
+    ctx = compute_context_window(
+        transcript.words,
+        transcript.pauses,
+        audio,
+        sr,
+        audio.shape[1] / float(sr),
+        start_word_idx,
+        end_word_idx,
+    )
+    resolved_anchor, resolved_side = _resolve_task_anchor(task, ctx, anchor, remove_side)
+    instruction = build_auk_instruction(
+        task,
+        old_text=ctx.selected_text,
+        new_text=new_text,
+        anchor=resolved_anchor,
+        remove_side=resolved_side,
+        pitch_semitones=pitch_semitones,
+        speed_factor=speed_factor,
+        volume_db=volume_db,
+        nonverbal_target=nonverbal_target,
+    )
+    s_idx = max(0, int(round(ctx.span_start * sr)))
+    e_idx = min(audio.shape[1], int(round(ctx.span_end * sr)))
+    span_intensity = analyze_vocal_intensity(audio[:, s_idx:e_idx], sr)
+    gen_seconds = estimate_target_duration(
+        task,
+        ctx.slice_duration,
+        ctx.context_transcript,
+        old_text=ctx.selected_text,
+        new_text=new_text,
+        speed_factor=speed_factor,
+    )
+    return ctx, instruction, gen_seconds, span_intensity
+
+
 def preview_edit_plan(
     session: ProjectSession,
     *,
@@ -213,36 +326,20 @@ def preview_edit_plan(
     nonverbal_target: str | None = None,
 ) -> dict[str, Any]:
     """Compute <=24s context bounds, instruction string, and shouting advisory without running GPU."""
-    ctx = compute_context_window(
-        session.transcript.words,
-        session.transcript.pauses,
+    ctx, instruction, gen_seconds, span_intensity = _prepare_edit_plan(
         session.working_audio,
         session.sample_rate,
-        session.working_audio.shape[1] / float(session.sample_rate),
-        start_word_idx,
-        end_word_idx,
-    )
-    instruction = build_auk_instruction(
-        task,
-        old_text=ctx.selected_text,
+        session.transcript,
+        start_word_idx=start_word_idx,
+        end_word_idx=end_word_idx,
+        task=task,
         new_text=new_text,
-        anchor=anchor or (ctx.suffix_words[0].text if ctx.suffix_words else ctx.selected_text),
+        anchor=anchor,
         remove_side=remove_side,
         pitch_semitones=pitch_semitones,
         speed_factor=speed_factor,
         volume_db=volume_db,
         nonverbal_target=nonverbal_target,
-    )
-    s_idx = max(0, int(round(ctx.span_start * session.sample_rate)))
-    e_idx = min(session.working_audio.shape[1], int(round(ctx.span_end * session.sample_rate)))
-    span_intensity = analyze_vocal_intensity(session.working_audio[:, s_idx:e_idx], session.sample_rate)
-    gen_seconds = estimate_target_duration(
-        task,
-        ctx.slice_duration,
-        ctx.context_transcript,
-        old_text=ctx.selected_text,
-        new_text=new_text,
-        speed_factor=speed_factor,
     )
     return {
         "context": ctx.to_dict(),
@@ -260,6 +357,7 @@ def _splice_candidate_audio(
     gen_sr: int,
     ver: CandidateVerification,
     *,
+    task: EditTask = "replace",
     effective_vocal_mode: bool,
     vocals_slice: np.ndarray | None,
     accomp_slice: np.ndarray | None,
@@ -270,6 +368,10 @@ def _splice_candidate_audio(
     start_offset_ms: float = 0.0,
     end_offset_ms: float = 0.0,
 ) -> tuple[np.ndarray, SpliceMetrics]:
+    apply_loudness_match = task != "remove"
+    preserve_relative_loudness = task == "volume"
+    replace_with_room_tone = task == "remove" and preserve_duration
+
     if effective_vocal_mode and vocals_slice is not None and accomp_slice is not None:
         patched_vocals, v_metrics = prepare_and_splice_patch(
             vocals_slice,
@@ -277,6 +379,7 @@ def _splice_candidate_audio(
             gen_audio_24k,
             gen_sr,
             slice_start_sec=0.0,
+            slice_end_sec=vocals_slice.shape[1] / float(sr),
             orig_edit_start_sec=ctx.edit_start_in_slice,
             orig_edit_end_sec=ctx.edit_end_in_slice,
             gen_span_start_sec=ver.located_span_start,
@@ -288,6 +391,9 @@ def _splice_candidate_audio(
             eq_strength=eq_strength,
             start_offset_ms=start_offset_ms,
             end_offset_ms=end_offset_ms,
+            apply_loudness_match=apply_loudness_match,
+            preserve_relative_loudness=preserve_relative_loudness,
+            replace_with_room_tone=replace_with_room_tone,
         )
         remixed_slice = np.clip(patched_vocals + accomp_slice, -1.0, 1.0).astype(np.float32)
         e_in_s = v_metrics.edit_start_sample
@@ -316,6 +422,7 @@ def _splice_candidate_audio(
         gen_audio_24k,
         gen_sr,
         slice_start_sec=ctx.slice_start,
+        slice_end_sec=ctx.slice_end,
         orig_edit_start_sec=ctx.span_start,
         orig_edit_end_sec=ctx.span_end,
         gen_span_start_sec=ver.located_span_start,
@@ -327,6 +434,9 @@ def _splice_candidate_audio(
         eq_strength=eq_strength,
         start_offset_ms=start_offset_ms,
         end_offset_ms=end_offset_ms,
+        apply_loudness_match=apply_loudness_match,
+        preserve_relative_loudness=preserve_relative_loudness,
+        replace_with_room_tone=replace_with_room_tone,
     )
 
 
@@ -349,6 +459,9 @@ def execute_edit(
     seeds: list[int] | None = None,
     preserve_duration: bool = True,
     fade_ms: float = 35.0,
+    eq_strength: float = 0.65,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
     whisper_model: str = "small",
     whisper_device: str = "cpu",
     use_whisperx: bool = False,
@@ -358,47 +471,29 @@ def execute_edit(
     with session.lock:
         audio = session.working_audio
         sr = session.sample_rate
-        total_dur = audio.shape[1] / float(sr)
 
-        ctx = compute_context_window(
-            session.transcript.words,
-            session.transcript.pauses,
+        ctx, instruction, gen_seconds, span_intensity = _prepare_edit_plan(
             audio,
             sr,
-            total_dur,
-            start_word_idx,
-            end_word_idx,
-        )
-
-        # Lyric Mode always forces Vocal Mode semantics unless explicitly kept speech-only.
-        effective_vocal_mode = vocal_mode or (task == "lyric_edit")
-        instruction = build_auk_instruction(
-            task,
-            old_text=ctx.selected_text,
+            session.transcript,
+            start_word_idx=start_word_idx,
+            end_word_idx=end_word_idx,
+            task=task,
             new_text=new_text,
-            anchor=anchor or (ctx.suffix_words[0].text if ctx.suffix_words else ctx.selected_text),
+            anchor=anchor,
             remove_side=remove_side,
             pitch_semitones=pitch_semitones,
             speed_factor=speed_factor,
             volume_db=volume_db,
             nonverbal_target=nonverbal_target,
         )
-        gen_seconds = estimate_target_duration(
-            task,
-            ctx.slice_duration,
-            ctx.context_transcript,
-            old_text=ctx.selected_text,
-            new_text=new_text,
-            speed_factor=speed_factor,
-        )
+
+        # Lyric Mode always forces Vocal Mode semantics unless explicitly kept speech-only.
+        effective_vocal_mode = vocal_mode or (task == "lyric_edit")
 
         slice_s = max(0, int(round(ctx.slice_start * sr)))
         slice_e = min(audio.shape[1], int(round(ctx.slice_end * sr)))
         slice_audio = audio[:, slice_s:slice_e]
-
-        span_s = max(0, int(round(ctx.span_start * sr)))
-        span_e = min(audio.shape[1], int(round(ctx.span_end * sr)))
-        span_intensity = analyze_vocal_intensity(audio[:, span_s:span_e], sr)
 
         sep_backend: str | None = None
         vocals_slice: np.ndarray | None = None
@@ -406,7 +501,12 @@ def execute_edit(
         auk_input_slice = slice_audio
 
         if effective_vocal_mode:
-            vocals_slice, accomp_slice, sep_backend = separate_vocals_and_accompaniment(slice_audio, sr)
+            vocals_slice, accomp_slice, sep_backend = separate_vocals_and_accompaniment(
+                slice_audio,
+                sr,
+                variant=model_variant,
+                auto_download=auto_download,
+            )
             auk_input_slice = vocals_slice
 
         takes = generate_candidates(
@@ -442,12 +542,16 @@ def execute_edit(
                 take.audio_24k,
                 take.sample_rate,
                 ver,
+                task=task,
                 effective_vocal_mode=effective_vocal_mode,
                 vocals_slice=vocals_slice,
                 accomp_slice=accomp_slice,
                 slice_s=slice_s,
                 fade_ms=fade_ms,
                 preserve_duration=preserve_duration,
+                eq_strength=eq_strength,
+                start_offset_ms=start_offset_ms,
+                end_offset_ms=end_offset_ms,
             )
 
             peaks = compute_waveform_peaks(patched_full, sr)
@@ -482,6 +586,7 @@ def execute_edit(
             accomp_slice=accomp_slice,
         )
         session.current_edit = record
+        session._invalidate_audio_cache()
         return record
 
 
@@ -512,6 +617,7 @@ def resplice_pending_edit(
             cand.gen_audio_24k,
             cand.gen_sr,
             cand.verification,
+            task=edit.task,
             effective_vocal_mode=edit.vocal_mode,
             vocals_slice=edit.vocals_slice,
             accomp_slice=edit.accomp_slice,
@@ -525,6 +631,7 @@ def resplice_pending_edit(
         cand.patched_audio = patched_full
         cand.metrics = metrics
         cand.peaks = compute_waveform_peaks(patched_full, session.sample_rate)
+        session._invalidate_audio_cache()
         return edit
 
 
@@ -581,7 +688,102 @@ def select_candidate(session: ProjectSession, candidate_index: int) -> EditRecor
         if candidate_index not in valid:
             raise ValueError(f"Candidate {candidate_index} not found (available: {sorted(valid)}).")
         session.current_edit.selected_candidate_index = candidate_index
+        session.audio_cache = {k: v for k, v in session.audio_cache.items() if k[0] != "patched"}
         return session.current_edit
+
+
+def discard_pending_edit(session: ProjectSession) -> dict[str, Any]:
+    """Clear any uncommitted edit draft without altering committed undo history."""
+    with session.lock:
+        session.current_edit = None
+        session._invalidate_audio_cache()
+        return session.to_load_payload()
+
+
+def _shift_word(word: WordToken, delta_sec: float, index: int) -> WordToken:
+    start = max(0.0, word.start + delta_sec)
+    end = max(start, word.end + delta_sec)
+    return WordToken(index=index, text=word.text, start=start, end=end, probability=word.probability)
+
+
+def _update_transcript_after_commit(
+    transcript: TranscriptResult,
+    edit: EditRecord,
+    active_cand: CandidateResult,
+    sample_rate: int,
+) -> TranscriptResult:
+    """Sync word tokens and timestamps after committing without re-running Whisper."""
+    words = list(transcript.words)
+    selected = edit.context.selected_words
+    metrics = active_cand.metrics
+    delta_sec = metrics.duration_delta_samples / float(sample_rate)
+
+    if words and selected:
+        start_idx = selected[0].index
+        end_idx = selected[-1].index
+        if 0 <= start_idx <= end_idx < len(words):
+            if edit.task in CONTENT_EDIT_TASKS:
+                if edit.task == "remove":
+                    new_tokens: list[str] = []
+                else:
+                    target_text = (
+                        active_cand.verification.expected_target_text
+                        or active_cand.verification.transcribed_target_text
+                        or ""
+                    )
+                    new_tokens = [tok for tok in target_text.split() if tok]
+
+                span_start_t = max(0.0, metrics.fade_in_start_sample / float(sample_rate))
+                adj_end_out = metrics.edit_end_sample + metrics.duration_delta_samples
+                span_end_t = max(span_start_t, adj_end_out / float(sample_rate))
+
+                inserted: list[WordToken] = []
+                n_tok = len(new_tokens)
+                for i, tok in enumerate(new_tokens):
+                    w_start = span_start_t + (span_end_t - span_start_t) * (i / n_tok)
+                    w_end = span_start_t + (span_end_t - span_start_t) * ((i + 1) / n_tok)
+                    inserted.append(
+                        WordToken(
+                            index=start_idx + i,
+                            text=tok,
+                            start=float(w_start),
+                            end=float(max(w_start, w_end)),
+                            probability=1.0,
+                        )
+                    )
+                combined = list(words[:start_idx]) + inserted + [
+                    _shift_word(w, delta_sec, 0) for w in words[end_idx + 1 :]
+                ]
+            else:
+                # Non-content tasks preserve word count/indices so batch-split chunks stay aligned.
+                combined = list(words[: end_idx + 1]) + [
+                    _shift_word(w, delta_sec, 0) for w in words[end_idx + 1 :]
+                ]
+
+            words = [
+                WordToken(index=i, text=w.text, start=w.start, end=w.end, probability=w.probability)
+                for i, w in enumerate(combined)
+            ]
+
+    new_text = (
+        " ".join(w.text for w in words).strip()
+        if words
+        else ("" if (transcript.words and edit.task in CONTENT_EDIT_TASKS) else transcript.text)
+    )
+    new_pauses = (
+        detect_pauses(words, active_cand.patched_audio, sample_rate)
+        if active_cand.patched_audio is not None
+        else list(transcript.pauses)
+    )
+    return TranscriptResult(
+        language=transcript.language,
+        language_probability=transcript.language_probability,
+        text=new_text,
+        words=words,
+        pauses=new_pauses,
+        backend=transcript.backend,
+        fallback_reason=transcript.fallback_reason,
+    )
 
 
 def commit_pending_edit(
@@ -589,6 +791,7 @@ def commit_pending_edit(
     *,
     realign: bool = False,
     whisper_model: str = "small",
+    use_whisperx: bool = False,
 ) -> dict[str, Any]:
     """Commit the active candidate to `working_audio` and push previous state onto undo stack."""
     with session.lock:
@@ -597,6 +800,7 @@ def commit_pending_edit(
         edit = session.current_edit
         active = edit.active_candidate
         session.undo_stack.append((session.working_audio, session.transcript))
+        session.redo_stack.clear()
         session.working_audio = active.patched_audio
         session.history.append(
             {
@@ -615,20 +819,17 @@ def commit_pending_edit(
                 model_size=whisper_model,
                 device="cpu",
                 language=session.transcript.language,
+                use_whisperx=use_whisperx,
             )
         else:
-            # Update pauses cleanly while keeping timeline indices intact.
-            new_pauses = detect_pauses(session.transcript.words, session.working_audio, session.sample_rate)
-            session.transcript = TranscriptResult(
-                language=session.transcript.language,
-                language_probability=session.transcript.language_probability,
-                text=session.transcript.text,
-                words=session.transcript.words,
-                pauses=new_pauses,
-                backend=session.transcript.backend,
-                fallback_reason=session.transcript.fallback_reason,
+            session.transcript = _update_transcript_after_commit(
+                session.transcript,
+                edit,
+                active,
+                session.sample_rate,
             )
         session.current_edit = None
+        session._invalidate_audio_cache()
         return session.to_load_payload()
 
 
@@ -636,14 +837,32 @@ def undo_last_commit(session: ProjectSession) -> dict[str, Any]:
     with session.lock:
         if session.current_edit is not None:
             session.current_edit = None
+            session._invalidate_audio_cache()
             return session.to_load_payload()
         if not session.undo_stack:
             raise ValueError("Nothing to undo.")
         prev_audio, prev_transcript = session.undo_stack.pop()
+        hist_entry = session.history.pop() if session.history else {}
+        session.redo_stack.append((session.working_audio, session.transcript, hist_entry))
         session.working_audio = prev_audio
         session.transcript = prev_transcript
-        if session.history:
-            session.history.pop()
+        session._invalidate_audio_cache()
+        return session.to_load_payload()
+
+
+def redo_last_edit(session: ProjectSession) -> dict[str, Any]:
+    """Re-apply the most recently undone commit onto `working_audio`."""
+    with session.lock:
+        if not session.redo_stack:
+            raise ValueError("Nothing to redo.")
+        next_audio, next_transcript, hist_entry = session.redo_stack.pop()
+        session.undo_stack.append((session.working_audio, session.transcript))
+        session.working_audio = next_audio
+        session.transcript = next_transcript
+        if hist_entry:
+            session.history.append(hist_entry)
+        session.current_edit = None
+        session._invalidate_audio_cache()
         return session.to_load_payload()
 
 

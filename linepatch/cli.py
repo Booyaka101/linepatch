@@ -10,6 +10,14 @@ from linepatch import __version__
 from linepatch.exceptions import LinePatchError
 
 
+class _ExplicitStoreAction(argparse.Action):
+    """Track whether an argument with a default was explicitly supplied on the command line."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linepatch",
@@ -21,6 +29,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # UI launcher (`linepatch` or `linepatch ui`)
     ui_p = sub.add_parser("ui", help="Launch the LinePatch workbench server and UI (default).")
+    ui_p.add_argument("file", nargs="?", default=None, help="Optional media file to pre-load in the workbench")
+    ui_p.add_argument("--file", dest="file_flag", default=None, help="Optional media file path (alias for positional file)")
     ui_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ui_p.add_argument("--port", type=int, default=8450, help="Port number (default: 8450)")
     ui_p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
@@ -65,14 +75,21 @@ def _build_parser() -> argparse.ArgumentParser:
     patch_p.add_argument("--split-long", action="store_true", help="Auto-split spans >24s at pauses and patch sequentially")
     patch_p.add_argument("--vocal-mode", action="store_true", help="Isolate vocals and remix with original accompaniment")
     patch_p.add_argument("--model", choices=["flash", "base"], default="flash", help="AuK model variant")
-    patch_p.add_argument("--takes", type=int, default=2, help="Number of candidate seeds to generate & rank")
+    patch_p.add_argument("--takes", type=int, default=2, action=_ExplicitStoreAction, help="Number of candidate seeds to generate & rank")
+    patch_p.add_argument("--take", type=int, default=None, help="1-based candidate index override (`#1`, `#2`, ...) before export (default: top-ranked winner)")
+    patch_p.add_argument("--seeds", type=int, nargs="+", default=None, help="Explicit RNG seeds for candidate takes")
     patch_p.add_argument(
         "--natural-duration",
         action="store_true",
         help="Allow output duration to ripple instead of preserving exact original timeline duration",
     )
     patch_p.add_argument("--fade-ms", type=float, default=35.0, help="Equal-power crossfade duration in ms")
+    patch_p.add_argument("--eq-strength", type=float, default=0.65, help="Spectral/air EQ match strength 0.0..1.0 (default: 0.65)")
+    patch_p.add_argument("--start-offset-ms", type=float, default=0.0, help="Trim offset at patch start in ms (default: 0.0)")
+    patch_p.add_argument("--end-offset-ms", type=float, default=0.0, help="Trim offset at patch end in ms (default: 0.0)")
     patch_p.add_argument("--whisper-model", default="small", help="faster-whisper model size (tiny/small/large-v3)")
+    patch_p.add_argument("--whisper-device", choices=["auto", "cpu", "cuda"], default="auto", help="Whisper device for initial load alignment (default: auto)")
+    patch_p.add_argument("--language", default=None, help="Optional ISO language code for Whisper alignment (e.g. en)")
     patch_p.add_argument("--whisperx", action="store_true", help="Refine timestamps with optional whisperx")
     patch_p.add_argument("--auto-download", action="store_true", help="Download missing AuK/Qwen weights automatically")
     patch_p.add_argument("--json", action="store_true", help="Print structured JSON summary")
@@ -94,12 +111,23 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         export_session_audio,
         load_project,
         resolve_span_indices,
+        select_candidate,
     )
 
+    if args.take is not None and args.take < 1:
+        raise ValueError("--take must be >= 1.")
+
     new_text = args.new_text if args.new_text is not None else args.new_text_alt
+    num_takes = (
+        args.takes
+        if getattr(args, "_takes_explicit", False)
+        else (len(args.seeds) if args.seeds else args.takes)
+    )
     session = load_project(
         args.input,
         whisper_model=args.whisper_model,
+        whisper_device=args.whisper_device,
+        language=args.language,
         use_whisperx=args.whisperx,
     )
     s_word, e_word = resolve_span_indices(
@@ -122,9 +150,13 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         nonverbal_target=args.nonverbal,
         vocal_mode=args.vocal_mode,
         model_variant=args.model,
-        num_takes=args.takes,
+        num_takes=num_takes,
+        seeds=args.seeds,
         preserve_duration=not args.natural_duration,
         fade_ms=args.fade_ms,
+        eq_strength=args.eq_strength,
+        start_offset_ms=args.start_offset_ms,
+        end_offset_ms=args.end_offset_ms,
         whisper_model=args.whisper_model,
         use_whisperx=args.whisperx,
         auto_download=args.auto_download,
@@ -140,6 +172,8 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         return 0
 
     record = execute_edit(session, **shared_kwargs)
+    if args.take is not None:
+        record = select_candidate(session, args.take - 1)
     out_path = export_session_audio(session, args.output)
     payload = {
         "output": str(out_path),
@@ -197,13 +231,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command in {None, "ui"}:
+            from linepatch.media import validate_media_path
             from linepatch.server import serve_workbench
 
             host = getattr(args, "host", "127.0.0.1")
             port = getattr(args, "port", 8450)
             no_browser = getattr(args, "no_browser", False)
             desktop = getattr(args, "desktop", False)
-            serve_workbench(host=host, port=port, open_browser=not no_browser, desktop_window=desktop)
+            initial_file = getattr(args, "file", None) or getattr(args, "file_flag", None)
+            if initial_file:
+                initial_file = validate_media_path(initial_file).resolve()
+            serve_workbench(
+                host=host,
+                port=port,
+                open_browser=not no_browser,
+                desktop_window=desktop,
+                initial_file=initial_file,
+            )
             return 0
         if args.command == "patch":
             return _cmd_patch(args)

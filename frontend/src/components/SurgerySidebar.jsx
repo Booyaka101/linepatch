@@ -57,8 +57,14 @@ export default function SurgerySidebar({
   onRunPatch,
   onSelectCandidate,
   onCommit,
+  onDiscardDraft,
   onUndo,
+  onRedo,
   undoDepth,
+  redoDepth,
+  realignOnCommit,
+  onRealignOnCommitChange,
+  history,
 }) {
   const needsNewText = ['replace', 'insert_before', 'insert_after', 'lyric_edit'].includes(task);
   const needsAnchor = ['insert_before', 'insert_after', 'add_nonverbal'].includes(task);
@@ -67,11 +73,18 @@ export default function SurgerySidebar({
     <aside className="panel" aria-labelledby="surgery-heading">
       <div className="panel-header">
         <h2 id="surgery-heading" className="panel-title">Surgical Controls</h2>
-        {undoDepth > 0 && (
-          <button type="button" className="btn" onClick={onUndo} disabled={busy}>
-            Undo ({undoDepth})
-          </button>
-        )}
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {undoDepth > 0 && (
+            <button type="button" className="btn" onClick={onUndo} disabled={busy} title="Undo last committed edit (Ctrl+Z)">
+              Undo ({undoDepth})
+            </button>
+          )}
+          {redoDepth > 0 && (
+            <button type="button" className="btn" onClick={onRedo} disabled={busy} title="Redo last undone edit (Ctrl+Shift+Z / Ctrl+Y)">
+              Redo ({redoDepth})
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="task-grid" role="group" aria-label="Edit operation">
@@ -151,7 +164,16 @@ export default function SurgerySidebar({
               </option>
             ))}
           </select>
+          <p className="task-hint" style={{ marginTop: 4, marginBottom: 0 }}>
+            Scales delivery speed across the selected context. Uncheck &ldquo;Preserve exact file duration&rdquo; if total runtime should expand or shrink.
+          </p>
         </div>
+      )}
+
+      {task === 'remove' && (
+        <p className="task-hint">
+          Removes the selected span cleanly. Leave &ldquo;Preserve exact file duration&rdquo; checked for video/podcast sync, or uncheck it to close the gap naturally.
+        </p>
       )}
 
       {task === 'volume' && (
@@ -201,6 +223,9 @@ export default function SurgerySidebar({
                 <option value="before">Before selected word</option>
                 <option value="after">After selected word</option>
               </select>
+              <p className="task-hint" style={{ marginTop: 6, marginBottom: 0 }}>
+                Inserts a natural {nonverbalTarget} next to the anchor. Uncheck &ldquo;Preserve exact file duration&rdquo; when inserting into tight speech.
+              </p>
             </div>
           )}
         </div>
@@ -248,7 +273,7 @@ export default function SurgerySidebar({
           <div className="mono" style={{ marginBottom: 6 }}>
             [{formatTime(preview.context.slice_start)} – {formatTime(preview.context.slice_end)}] · target {preview.estimated_gen_seconds.toFixed(2)}s
           </div>
-          <div className="mono" style={{ color: '#7dd3fc' }}>
+          <div className="mono instruction-code">
             {preview.instruction}
           </div>
         </div>
@@ -274,15 +299,36 @@ export default function SurgerySidebar({
         <div style={{ marginTop: 16 }}>
           <div className="panel-header" style={{ marginBottom: 8 }}>
             <h3 className="panel-title">Ranked Candidates</h3>
-            <button
-              type="button"
-              className="btn btn-patch"
-              onClick={onCommit}
-              disabled={busy}
-            >
-              Commit Patch
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={onDiscardDraft}
+                disabled={busy}
+                title="Discard pending edit without affecting undo history"
+              >
+                Discard Draft
+              </button>
+              <button
+                type="button"
+                className="btn btn-patch"
+                onClick={onCommit}
+                disabled={busy}
+              >
+                Commit Patch
+              </button>
+            </div>
           </div>
+
+          <label className="switch-row" htmlFor="realign-commit-toggle">
+            <span>Re-align ASR on Commit</span>
+            <input
+              id="realign-commit-toggle"
+              type="checkbox"
+              checked={realignOnCommit}
+              onChange={(e) => onRealignOnCommitChange(e.target.checked)}
+            />
+          </label>
 
           {activeEdit.candidates.map((c) => {
             const isSelected = c.index === activeEdit.selected_candidate_index;
@@ -379,6 +425,29 @@ export default function SurgerySidebar({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {history && history.length > 0 && (
+        <div className="history-panel">
+          <h3 className="panel-title">Patch History ({history.length})</h3>
+          <ol className="history-list">
+            {history.map((item, idx) => (
+              <li key={item.edit_id || idx} className="history-item">
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  <strong className="mono">#{idx + 1} · {item.task}</strong>
+                  <span className="mono" style={{ color: 'var(--text-dim)' }}>
+                    Take #{(item.candidate_index ?? 0) + 1}
+                  </span>
+                </div>
+                <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
+                  {item.before && item.after
+                    ? `"${item.before}" → "${item.after}"`
+                    : item.instruction}
+                </div>
+              </li>
+            ))}
+          </ol>
         </div>
       )}
     </aside>

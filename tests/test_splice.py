@@ -180,3 +180,57 @@ def test_wsola_time_fit_preserves_pitch_and_duration():
     assert abs(peak_hz - 220.0) < 6.0
     # Stereo amplitude ratio and continuity preserved
     assert abs(float(np.std(fitted[1])) / float(np.std(fitted[0])) - 0.7) < 0.05
+
+
+def test_volume_preserves_gain_and_remove_uses_quiet_room_tone():
+    from linepatch.splice import measure_lufs_and_rms
+
+    sr = 48000
+    n = 4 * sr
+    t = np.arange(n) / sr
+    orig_sig = (0.12 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    orig = np.stack([orig_sig, orig_sig], axis=0)
+
+    # 24 kHz generated slice where surrounding context is ~0.12 but edited [1.5s..2.2s] is +10 dB louder (~0.38)
+    gen_sr = 24000
+    tg = np.arange(4 * gen_sr) / gen_sr
+    gen_24k = (0.12 * np.sin(2 * np.pi * 220 * tg)).astype(np.float32)
+    s24, e24 = int(1.5 * gen_sr), int(2.2 * gen_sr)
+    gen_24k[s24:e24] = (0.38 * np.sin(2 * np.pi * 220 * tg[s24:e24])).astype(np.float32)
+
+    _, vol_metrics = prepare_and_splice_patch(
+        orig,
+        sr,
+        gen_24k,
+        gen_sr,
+        slice_start_sec=0.0,
+        slice_end_sec=4.0,
+        orig_edit_start_sec=1.5,
+        orig_edit_end_sec=2.2,
+        gen_span_start_sec=1.5,
+        gen_span_end_sec=2.2,
+        preserve_relative_loudness=True,
+        apply_eq=False,
+    )
+    assert vol_metrics.patch_lufs_after > vol_metrics.ref_lufs + 7.5
+
+    # Room-tone deletion keeps exact duration while keeping deleted region far quieter than reference
+    removed, rm_metrics = prepare_and_splice_patch(
+        orig,
+        sr,
+        gen_24k,
+        gen_sr,
+        slice_start_sec=0.0,
+        slice_end_sec=4.0,
+        orig_edit_start_sec=1.5,
+        orig_edit_end_sec=2.2,
+        gen_span_start_sec=1.5,
+        gen_span_end_sec=1.6,
+        preserve_duration=True,
+        replace_with_room_tone=True,
+    )
+    assert removed.shape == orig.shape
+    assert np.array_equal(removed[:, : rm_metrics.fade_in_start_sample], orig[:, : rm_metrics.fade_in_start_sample])
+    assert np.array_equal(removed[:, rm_metrics.fade_out_end_sample :], orig[:, rm_metrics.fade_out_end_sample :])
+    mid_lufs, _ = measure_lufs_and_rms(removed[:, int(1.65 * sr) : int(2.05 * sr)], sr)
+    assert mid_lufs < rm_metrics.ref_lufs - 12.0

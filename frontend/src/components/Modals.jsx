@@ -92,15 +92,16 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
           <p style={{ margin: '0 0 8px', fontSize: '0.88rem', color: 'var(--text-muted)' }}>
             Or drop an audio/video file here to upload
           </p>
-          <label htmlFor="file-upload-input" className="btn" style={{ cursor: 'pointer' }}>
+          <label htmlFor="file-upload-input" className="btn file-upload-label">
             Choose File...
             <input
               id="file-upload-input"
+              className="sr-only"
               type="file"
               accept=".wav,.mp3,.flac,.mp4,.mkv"
-              style={{ display: 'none' }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = '';
                 if (file) onUploadFile(file, whisperModel, useWhisperX);
               }}
             />
@@ -120,10 +121,16 @@ export function LoadMediaDialog({ open, onClose, onLoadPath, onUploadFile, busy 
   );
 }
 
-export function ExportDialog({ open, hasVideo, defaultFilename, onClose, onExport, busy }) {
+export function ExportDialog({ open, hasVideo, filenameStem, defaultFilename, onClose, onExport, busy }) {
   const ref = useRef(null);
   const [format, setFormat] = useState('wav');
   const [outputPath, setOutputPath] = useState('');
+
+  useEffect(() => {
+    if (!hasVideo && (format === 'mp4' || format === 'mkv')) {
+      setFormat('wav');
+    }
+  }, [hasVideo, format]);
 
   useEffect(() => {
     const dlg = ref.current;
@@ -131,6 +138,10 @@ export function ExportDialog({ open, hasVideo, defaultFilename, onClose, onExpor
     if (open && !dlg.open) dlg.showModal();
     if (!open && dlg.open) dlg.close();
   }, [open]);
+
+  const dynamicPlaceholder = filenameStem
+    ? `${filenameStem}_patched.${format}`
+    : `${(defaultFilename || 'patched.wav').replace(/\.(wav|flac|mp3|mp4|mkv)$/i, '')}.${format}`;
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -169,7 +180,7 @@ export function ExportDialog({ open, hasVideo, defaultFilename, onClose, onExpor
             type="text"
             value={outputPath}
             onChange={(e) => setOutputPath(e.target.value)}
-            placeholder={defaultFilename}
+            placeholder={dynamicPlaceholder}
           />
         </div>
 

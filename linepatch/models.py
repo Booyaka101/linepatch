@@ -327,7 +327,7 @@ def get_auk_engine(
     auto_download: bool = False,
     dtype: str = "bf16",
 ):
-    """Load and cache `AukInfer` with `cpu_offload=True` and `attn_backend='torch'`."""
+    """Load and cache `AukInfer` with `cpu_offload=True` and supported runtime kwargs."""
     try:
         from auk.infer.infer_auk import AukInfer
     except ImportError as exc:
@@ -351,15 +351,21 @@ def get_auk_engine(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+    # Release any CUDA-resident Whisper model before checking free VRAM for AuK (~16.8 GiB).
+    from linepatch.align import release_whisper_cuda_models
+
+    release_whisper_cuda_models()
     assert_cuda_and_vram()
     paths = resolve_model_paths(variant=variant, auto_download=auto_download)
     init_params = inspect.signature(AukInfer.__init__).parameters
     extra_kwargs: dict[str, Any] = {}
     if variant == "base" and "sequential_offload" in init_params:
         extra_kwargs["sequential_offload"] = True
-        logger.info("Loading AuK (base) with cpu_offload=True, sequential_offload=True, and attn_backend=torch...")
-    else:
-        logger.info("Loading AuK (%s) with cpu_offload=True and attn_backend=torch...", variant)
+    if "attn_backend" in init_params:
+        extra_kwargs["attn_backend"] = "torch"
+
+    active_flags = ["cpu_offload=True", *(f"{k}={v}" for k, v in extra_kwargs.items())]
+    logger.info("Loading AuK (%s) with %s...", variant, ", ".join(active_flags))
     engine = AukInfer(
         config_path=str(paths.config_path),
         ckpt_path=str(paths.ckpt_path),
@@ -407,6 +413,8 @@ def separate_vocals_and_accompaniment(
     *,
     model_filename: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     prefer_backend: Literal["auto", "audio-separator", "auk"] = "auto",
+    variant: ModelVariant = "flash",
+    auto_download: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, str]:
     """Isolate vocals and instrumental accompaniment deterministically for Vocal/Lyric Mode.
 
@@ -484,19 +492,24 @@ def separate_vocals_and_accompaniment(
         msgs = build_chatml_messages(instr, str(mix_wav))
         vocals_24k, out_sr = run_serialized_auk(
             msgs,
-            variant="flash",
+            variant=variant,
             audio_path=str(mix_wav),
             gen_seconds=audio.shape[1] / float(sr),
             seed=42,
+            auto_download=auto_download,
         )
     finally:
         mix_wav.unlink(missing_ok=True)
 
     vocals_up = resample_audio(vocals_24k[np.newaxis, :], out_sr, sr)
     vocals_fit = _fit_channels_and_length(vocals_up, audio.shape[0], audio.shape[1])
-    # Match rough vocal RMS against mix speech band before residual subtraction.
-    accompaniment = np.ascontiguousarray(audio - vocals_fit, dtype=np.float32)
-    return vocals_fit, accompaniment, "auk:separate_vocals"
+    # Scale extracted vocals by orthogonal projection onto the mix before residual subtraction.
+    denom = float(np.sum(vocals_fit.astype(np.float64) ** 2))
+    if denom > 1e-8:
+        alpha = float(np.clip(np.sum(audio.astype(np.float64) * vocals_fit.astype(np.float64)) / denom, 0.25, 2.5))
+        vocals_fit = np.ascontiguousarray(vocals_fit * alpha, dtype=np.float32)
+    accompaniment = np.clip(audio - vocals_fit, -1.0, 1.0).astype(np.float32)
+    return vocals_fit, np.ascontiguousarray(accompaniment, dtype=np.float32), "auk:separate_vocals"
 
 
 def _fit_channels_and_length(arr: np.ndarray, channels: int, num_samples: int) -> np.ndarray:
