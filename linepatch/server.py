@@ -67,6 +67,7 @@ class LoadPathRequest(BaseModel):
     whisper_device: str = "auto"
     language: str | None = None
     use_whisperx: bool = False
+    aligner: str | None = None
 
 
 class EditRequest(BaseModel):
@@ -92,6 +93,7 @@ class EditRequest(BaseModel):
     end_offset_ms: float = Field(default=0.0, ge=-80.0, le=80.0)
     whisper_model: str = "small"
     use_whisperx: bool = False
+    aligner: str | None = None
 
 
 class AuditionRequest(BaseModel):
@@ -113,6 +115,7 @@ class CommitRequest(BaseModel):
     realign: bool = False
     whisper_model: str = "small"
     use_whisperx: bool = False
+    aligner: str | None = None
 
 
 class ExportRequest(BaseModel):
@@ -195,6 +198,7 @@ def _edit_request_kwargs(req: EditRequest, *, include_execution: bool = False) -
                 "end_offset_ms": req.end_offset_ms,
                 "whisper_model": req.whisper_model,
                 "use_whisperx": req.use_whisperx,
+                "aligner": req.aligner,
             }
         )
     return base
@@ -276,6 +280,7 @@ def create_app(
             whisper_device=req.whisper_device,
             language=req.language,
             use_whisperx=req.use_whisperx,
+            aligner=req.aligner,
         )
         return _register_session(app.state.store, session)
 
@@ -286,6 +291,7 @@ def create_app(
         whisper_device: str = Form("auto"),
         language: str | None = Form(None),
         use_whisperx: bool = Form(False),
+        aligner: str | None = Form(None),
     ) -> dict[str, Any]:
         filename = Path(file.filename or "upload.wav").name
         suffix = Path(filename).suffix or ".wav"
@@ -300,6 +306,7 @@ def create_app(
             whisper_device=whisper_device,
             language=language or None,
             use_whisperx=use_whisperx,
+            aligner=aligner or None,
         )
         return _register_session(app.state.store, session)
 
@@ -355,6 +362,7 @@ def create_app(
             realign=req.realign,
             whisper_model=req.whisper_model,
             use_whisperx=req.use_whisperx,
+            aligner=req.aligner,
         )
 
     @app.post("/api/undo/{project_id}")

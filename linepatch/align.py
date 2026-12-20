@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import difflib
 import gc
 import logging
+import math
 import os
 import re
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Protocol, Sequence
 
 import numpy as np
 
@@ -23,6 +25,53 @@ MAX_CONTEXT_WINDOW_SEC = 24.0
 DEFAULT_TARGET_PAD_SEC = 6.0
 MAX_RECOMMENDED_WORDS = 10
 WHISPER_SAMPLE_RATE = 16000
+
+AlignerBackend = Literal["none", "whisperx", "qwen3"]
+ALIGNER_BACKENDS: tuple[str, ...] = ("none", "whisperx", "qwen3")
+QWEN3_MODEL_ID = "Qwen/Qwen3-ForcedAligner-0.6B"
+QWEN3_CHUNK_SECONDS = 40.0
+QWEN3_PAD_SECONDS = 0.5
+QWEN3_MAX_SHIFT_SEC = 2.0
+
+# Matches readalign's language resolution contract for Qwen3-ForcedAligner-0.6B (Apache-2.0).
+QWEN3_LANGUAGE_MAP: dict[str, str] = {
+    "en": "English",
+    "eng": "English",
+    "english": "English",
+    "zh": "Chinese",
+    "zho": "Chinese",
+    "chi": "Chinese",
+    "cmn": "Chinese",
+    "chinese": "Chinese",
+    "yue": "Cantonese",
+    "cantonese": "Cantonese",
+    "fr": "French",
+    "fra": "French",
+    "fre": "French",
+    "french": "French",
+    "de": "German",
+    "deu": "German",
+    "ger": "German",
+    "german": "German",
+    "it": "Italian",
+    "ita": "Italian",
+    "italian": "Italian",
+    "ja": "Japanese",
+    "jpn": "Japanese",
+    "japanese": "Japanese",
+    "ko": "Korean",
+    "kor": "Korean",
+    "korean": "Korean",
+    "pt": "Portuguese",
+    "por": "Portuguese",
+    "portuguese": "Portuguese",
+    "ru": "Russian",
+    "rus": "Russian",
+    "russian": "Russian",
+    "es": "Spanish",
+    "spa": "Spanish",
+    "spanish": "Spanish",
+}
 
 _WORD_NORM_RE = re.compile(r"[^\w']+", re.UNICODE)
 _MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
@@ -330,6 +379,295 @@ def _refine_with_whisperx(
     return refined or words
 
 
+def resolve_qwen3_language(language: str | None) -> str:
+    """Resolve an ISO language code or name to a Qwen3ForcedAligner language label."""
+    if not language:
+        return "English"
+    cleaned = language.strip().lower().split("-")[0].split("_")[0]
+    return QWEN3_LANGUAGE_MAP.get(cleaned, language.strip())
+
+
+def resolve_aligner_backend(
+    aligner: str | None = None,
+    *,
+    use_whisperx: bool = False,
+) -> str:
+    """Resolve the requested forced-aligner backend while preserving ``use_whisperx`` compat."""
+    if aligner is not None:
+        normalized = aligner.strip().lower()
+        if not normalized or normalized == "none":
+            return "none"
+        if normalized in _FORCED_ALIGNER_REGISTRY:
+            return normalized
+        valid = ", ".join(sorted({"none", *_FORCED_ALIGNER_REGISTRY}))
+        raise ValueError(f"Unknown forced aligner '{aligner}'. Expected one of: {valid}.")
+    return "whisperx" if use_whisperx else "none"
+
+
+class ForcedAlignerAdapter(Protocol):
+    """Pluggable forced-aligner contract shared across linepatch and readalign."""
+
+    name: str
+
+    def align_words(
+        self,
+        words: Sequence[WordToken],
+        mono_16k: np.ndarray,
+        *,
+        language: str,
+        device: str,
+    ) -> list[WordToken]:
+        """Refine word/syllable boundary timestamps for ``words`` against 16 kHz mono audio."""
+        ...
+
+
+def _load_qwen3_aligner(device: str, model_id: str = QWEN3_MODEL_ID) -> tuple[Any, str]:
+    """Load and cache Apache-2.0 Qwen/Qwen3-ForcedAligner-0.6B via optional ``qwen-asr``."""
+    try:
+        import torch
+        from qwen_asr import Qwen3ForcedAligner
+    except ImportError as exc:
+        raise TranscriptionError(
+            "Qwen3 forced alignment requested, but `qwen-asr` is not installed.",
+            hint="Install optional Apache-2.0 Qwen3 support with `pip install linepatch[qwen3]`.",
+        ) from exc
+
+    resolved = device
+    if resolved == "auto":
+        resolved = "cuda" if torch.cuda.is_available() else "cpu"
+    key = ("qwen3", resolved, model_id)
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached, resolved
+
+    if resolved == "cuda":
+        bf16_ok = bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+        dtype = torch.bfloat16 if bf16_ok else torch.float16
+        device_map = "cuda:0"
+    else:
+        dtype = torch.float32
+        device_map = resolved
+
+    try:
+        model = Qwen3ForcedAligner.from_pretrained(
+            model_id,
+            dtype=dtype,
+            device_map=device_map,
+        )
+    except Exception as exc:
+        raise TranscriptionError(
+            f"Could not load Qwen3 forced aligner '{model_id}': {exc}",
+            hint="Verify network access or HF_HOME cache for Qwen/Qwen3-ForcedAligner-0.6B.",
+        ) from exc
+
+    with _MODEL_LOCK:
+        _MODEL_CACHE[key] = model
+    return model, resolved
+
+
+def _normalize_qwen3_items(raw: Any, duration: float) -> list[tuple[str, float, float]]:
+    items = (
+        raw[0]
+        if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple))
+        else raw
+    )
+    if not items:
+        return []
+    normalized: list[tuple[str, float, float]] = []
+    for item in items:
+        if isinstance(item, dict):
+            word_text = str(item.get("text", "")).strip()
+            start = item.get("start_time", item.get("start"))
+            end = item.get("end_time", item.get("end"))
+        else:
+            word_text = str(getattr(item, "text", "")).strip()
+            start = getattr(item, "start_time", getattr(item, "start", None))
+            end = getattr(item, "end_time", getattr(item, "end", None))
+        if not word_text or start is None or end is None:
+            continue
+        start_f = float(start)
+        end_f = float(end)
+        if not (math.isfinite(start_f) and math.isfinite(end_f)):
+            continue
+        start_f = max(0.0, min(start_f, duration))
+        end_f = max(start_f, min(end_f, duration))
+        normalized.append((word_text, start_f, end_f))
+    return normalized
+
+
+def _chunk_words_for_aligner(words: Sequence[WordToken], max_chunk_sec: float = QWEN3_CHUNK_SECONDS) -> list[list[WordToken]]:
+    chunks: list[list[WordToken]] = []
+    current: list[WordToken] = []
+    for word in words:
+        if current and (word.end - current[0].start) > max_chunk_sec:
+            chunks.append(current)
+            current = []
+        current.append(word)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+class Qwen3ForcedAlignerAdapter:
+    """Apache-2.0 Qwen3-ForcedAligner-0.6B adapter matching ``readalign``'s alignment contract."""
+
+    name: str = "qwen3"
+
+    def __init__(
+        self,
+        *,
+        model_id: str = QWEN3_MODEL_ID,
+        chunk_seconds: float = QWEN3_CHUNK_SECONDS,
+        pad_seconds: float = QWEN3_PAD_SECONDS,
+        max_shift_sec: float = QWEN3_MAX_SHIFT_SEC,
+    ) -> None:
+        self.model_id = model_id
+        self.chunk_seconds = float(chunk_seconds)
+        self.pad_seconds = float(pad_seconds)
+        self.max_shift_sec = float(max_shift_sec)
+
+    def align_words(
+        self,
+        words: Sequence[WordToken],
+        mono_16k: np.ndarray,
+        *,
+        language: str,
+        device: str,
+    ) -> list[WordToken]:
+        if not words or mono_16k.size == 0:
+            return list(words)
+        model, _ = _load_qwen3_aligner(device, model_id=self.model_id)
+        resolved_lang = resolve_qwen3_language(language)
+        total_sec = len(mono_16k) / float(WHISPER_SAMPLE_RATE)
+        updated = list(words)
+
+        for chunk in _chunk_words_for_aligner(words, max_chunk_sec=self.chunk_seconds):
+            begin = max(0.0, chunk[0].start - self.pad_seconds)
+            finish = min(total_sec, chunk[-1].end + self.pad_seconds)
+            if finish - begin < 0.05:
+                continue
+            s_idx = max(0, int(round(begin * WHISPER_SAMPLE_RATE)))
+            e_idx = min(len(mono_16k), int(round(finish * WHISPER_SAMPLE_RATE)))
+            seg = np.ascontiguousarray(mono_16k[s_idx:e_idx], dtype=np.float32)
+            if seg.size < WHISPER_SAMPLE_RATE // 10:
+                continue
+
+            chunk_text = " ".join(w.text for w in chunk).strip()
+            if not chunk_text:
+                continue
+            try:
+                raw = model.align(
+                    audio=(seg, WHISPER_SAMPLE_RATE),
+                    text=chunk_text,
+                    language=resolved_lang,
+                )
+            except Exception as exc:
+                logger.warning("Qwen3 forced aligner failed on chunk [%.2fs-%.2fs]: %s", begin, finish, exc)
+                continue
+
+            aligned = _normalize_qwen3_items(raw, seg.size / float(WHISPER_SAMPLE_RATE))
+            if not aligned:
+                continue
+
+            chunk_norm = [w.clean_text for w in chunk]
+            aligned_norm = [_WORD_NORM_RE.sub("", item[0]).lower() for item in aligned]
+            matcher = difflib.SequenceMatcher(None, chunk_norm, aligned_norm, autojunk=False)
+            for c_off, a_off, length in matcher.get_matching_blocks():
+                for step in range(length):
+                    word = chunk[c_off + step]
+                    _, a_start, a_end = aligned[a_off + step]
+                    new_start = max(0.0, min(total_sec, begin + a_start))
+                    new_end = max(new_start, min(total_sec, begin + a_end))
+                    if new_end <= new_start:
+                        continue
+                    if (
+                        abs(new_start - word.start) > self.max_shift_sec
+                        or abs(new_end - word.end) > self.max_shift_sec
+                    ):
+                        continue
+                    updated[word.index] = WordToken(
+                        index=word.index,
+                        text=word.text,
+                        start=float(new_start),
+                        end=float(new_end),
+                        probability=word.probability,
+                    )
+
+        # Enforce strict monotonic non-overlapping ordering so splice windows never invert.
+        monotonic: list[WordToken] = []
+        prev_end = 0.0
+        for idx, w in enumerate(updated):
+            ws = max(prev_end, min(total_sec, w.start))
+            we = max(ws, min(total_sec, w.end))
+            monotonic.append(
+                WordToken(
+                    index=idx,
+                    text=w.text,
+                    start=float(ws),
+                    end=float(we),
+                    probability=w.probability,
+                )
+            )
+            prev_end = we
+        return monotonic
+
+
+class WhisperXForcedAlignerAdapter:
+    """Adapter wrapping optional WhisperX alignment under the shared forced-aligner interface."""
+
+    name: str = "whisperx"
+
+    def align_words(
+        self,
+        words: Sequence[WordToken],
+        mono_16k: np.ndarray,
+        *,
+        language: str,
+        device: str,
+    ) -> list[WordToken]:
+        return _refine_with_whisperx(list(words), mono_16k, language, device)
+
+
+_FORCED_ALIGNER_REGISTRY: dict[str, ForcedAlignerAdapter] = {
+    "qwen3": Qwen3ForcedAlignerAdapter(),
+    "whisperx": WhisperXForcedAlignerAdapter(),
+}
+
+
+def register_forced_aligner(name: str, adapter: ForcedAlignerAdapter) -> None:
+    """Register a custom forced-aligner adapter under ``name``."""
+    key = name.strip().lower()
+    if not key or key == "none":
+        raise ValueError("Forced aligner name must be non-empty and cannot be 'none'.")
+    _FORCED_ALIGNER_REGISTRY[key] = adapter
+
+
+def get_forced_aligner(name: str) -> ForcedAlignerAdapter:
+    """Look up a registered forced-aligner adapter by name."""
+    key = name.strip().lower()
+    if key not in _FORCED_ALIGNER_REGISTRY:
+        valid = ", ".join(sorted(_FORCED_ALIGNER_REGISTRY))
+        raise ValueError(f"Unknown forced aligner '{name}'. Registered aligners: {valid}.")
+    return _FORCED_ALIGNER_REGISTRY[key]
+
+
+def refine_word_timestamps(
+    words: Sequence[WordToken],
+    mono_16k: np.ndarray,
+    *,
+    aligner: str = "qwen3",
+    language: str = "en",
+    device: str = "auto",
+) -> list[WordToken]:
+    """Refine ASR word timestamps using a registered forced-aligner adapter."""
+    resolved = resolve_aligner_backend(aligner)
+    if resolved == "none" or not words:
+        return list(words)
+    adapter = get_forced_aligner(resolved)
+    return adapter.align_words(words, mono_16k, language=language, device=device)
+
+
 def transcribe_audio(
     audio_or_path: np.ndarray | str | Path,
     sr: int | None = None,
@@ -338,8 +676,10 @@ def transcribe_audio(
     device: str = "auto",
     language: str | None = None,
     use_whisperx: bool = False,
+    aligner: str | None = None,
 ) -> TranscriptResult:
     """Transcribe local audio and produce word-level timestamps + acoustic pause boundaries."""
+    effective_aligner = resolve_aligner_backend(aligner, use_whisperx=use_whisperx)
     if isinstance(audio_or_path, (str, Path)):
         audio, sr_loaded, _ = load_audio_file(audio_or_path)
     else:
@@ -355,10 +695,16 @@ def transcribe_audio(
         device=device,
         language=language,
     )
-    if use_whisperx and words:
-        wx_dev = "cuda" if backend.endswith(":cuda") else "cpu"
-        words = _refine_with_whisperx(words, mono_16k, lang, wx_dev)
-        backend = f"{backend}+whisperx"
+    if effective_aligner != "none" and words:
+        align_dev = "cuda" if backend.endswith(":cuda") else "cpu"
+        words = refine_word_timestamps(
+            words,
+            mono_16k,
+            aligner=effective_aligner,
+            language=lang,
+            device=align_dev,
+        )
+        backend = f"{backend}+{effective_aligner}"
 
     pauses = detect_pauses(words, audio, sr_loaded)
     full_text = " ".join(w.text for w in words).strip()

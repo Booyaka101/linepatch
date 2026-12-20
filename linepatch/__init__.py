@@ -1,6 +1,6 @@
 """LinePatch: local-first spoken-word and sung-lyric audio surgery workbench."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from linepatch.exceptions import (
     CudaUnavailableError,

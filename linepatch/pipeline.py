@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from linepatch.align import (
+    MAX_CONTEXT_WINDOW_SEC,
     ContextWindow,
     TranscriptResult,
     WordToken,
@@ -24,10 +25,14 @@ from linepatch.align import (
 )
 from linepatch.auk_bridge import (
     CONTENT_EDIT_TASKS,
+    DEFAULT_CHAIN_MAX_CHUNK_SEC,
+    DEFAULT_CHAIN_OVERLAP_SEC,
     EditTask,
     build_auk_instruction,
     estimate_target_duration,
     generate_candidates,
+    generate_chained_candidates,
+    snap_speed_factor,
 )
 from linepatch.media import (
     MediaInfo,
@@ -82,6 +87,7 @@ class EditRecord:
     slice_start_sample: int = 0
     vocals_slice: np.ndarray | None = None
     accomp_slice: np.ndarray | None = None
+    overlap_chain: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
 
     @property
@@ -93,7 +99,7 @@ class EditRecord:
 
     def to_dict(self, *, include_peaks: bool = False) -> dict[str, Any]:
         active = self.active_candidate
-        return {
+        payload = {
             "edit_id": self.edit_id,
             "task": self.task,
             "instruction": self.instruction,
@@ -112,6 +118,9 @@ class EditRecord:
                 "context_wer": round(active.verification.context_wer, 4),
             },
         }
+        if self.overlap_chain is not None:
+            payload["overlap_chain"] = self.overlap_chain
+        return payload
 
 
 @dataclass
@@ -215,6 +224,7 @@ def load_project(
     whisper_device: str = "auto",
     language: str | None = None,
     use_whisperx: bool = False,
+    aligner: str | None = None,
 ) -> ProjectSession:
     """Load local media, align words with faster-whisper, detect pauses & shouting intensity."""
     audio, sr, info = load_audio_file(path)
@@ -225,6 +235,7 @@ def load_project(
         device=whisper_device,
         language=language,
         use_whisperx=use_whisperx,
+        aligner=aligner,
     )
     intensity = analyze_vocal_intensity(audio, sr)
     return ProjectSession(
@@ -440,6 +451,139 @@ def _splice_candidate_audio(
     )
 
 
+def _prepare_slice_and_stems(
+    audio: np.ndarray,
+    sr: int,
+    ctx: ContextWindow,
+    *,
+    task: EditTask,
+    vocal_mode: bool,
+    model_variant: ModelVariant,
+    auto_download: bool,
+) -> tuple[int, np.ndarray, bool, str | None, np.ndarray | None, np.ndarray | None]:
+    """Slice audio to `ctx` and run optional vocal separation."""
+    effective_vocal_mode = vocal_mode or (task == "lyric_edit")
+    slice_s = max(0, int(round(ctx.slice_start * sr)))
+    slice_e = min(audio.shape[1], int(round(ctx.slice_end * sr)))
+    slice_audio = audio[:, slice_s:slice_e]
+    if not effective_vocal_mode:
+        return slice_s, slice_audio, False, None, None, None
+    vocals_slice, accomp_slice, sep_backend = separate_vocals_and_accompaniment(
+        slice_audio,
+        sr,
+        variant=model_variant,
+        auto_download=auto_download,
+    )
+    return slice_s, vocals_slice, True, sep_backend, vocals_slice, accomp_slice
+
+
+def _verify_splice_and_record(
+    session: ProjectSession,
+    audio: np.ndarray,
+    sr: int,
+    *,
+    ctx: ContextWindow,
+    task: EditTask,
+    instruction: str,
+    span_intensity: IntensityReport,
+    takes: list[Any],
+    new_text: str | None,
+    effective_vocal_mode: bool,
+    sep_backend: str | None,
+    vocals_slice: np.ndarray | None,
+    accomp_slice: np.ndarray | None,
+    slice_s: int,
+    model_variant: ModelVariant,
+    fade_ms: float,
+    preserve_duration: bool,
+    eq_strength: float,
+    start_offset_ms: float,
+    end_offset_ms: float,
+    whisper_model: str,
+    whisper_device: str,
+    use_whisperx: bool,
+    aligner: str | None,
+    chain_by_idx: dict[int, Any] | None = None,
+    chain_meta: dict[str, Any] | None = None,
+) -> EditRecord:
+    """Verify generated takes, splice into `audio`, and store the pending EditRecord."""
+    verifications = verify_and_rank_candidates(
+        takes,
+        ctx,
+        task=task,
+        new_text=new_text,
+        whisper_model=whisper_model,
+        whisper_device=whisper_device,
+        use_whisperx=use_whisperx,
+        aligner=aligner,
+        language=session.transcript.language,
+    )
+    take_by_idx = {t.index: t for t in takes}
+    candidate_results: list[CandidateResult] = []
+    for ver in verifications:
+        take = take_by_idx[ver.candidate_index]
+        patched_full, metrics = _splice_candidate_audio(
+            audio,
+            sr,
+            ctx,
+            take.audio_24k,
+            take.sample_rate,
+            ver,
+            task=task,
+            effective_vocal_mode=effective_vocal_mode,
+            vocals_slice=vocals_slice,
+            accomp_slice=accomp_slice,
+            slice_s=slice_s,
+            fade_ms=fade_ms,
+            preserve_duration=preserve_duration,
+            eq_strength=eq_strength,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+        )
+        peaks = compute_waveform_peaks(patched_full, sr)
+        candidate_results.append(
+            CandidateResult(
+                index=take.index,
+                seed=take.seed,
+                verification=ver,
+                metrics=metrics,
+                patched_audio=patched_full,
+                peaks=peaks,
+                gen_audio_24k=take.audio_24k,
+                gen_sr=take.sample_rate,
+            )
+        )
+
+    best_idx = candidate_results[0].index
+    overlap_chain: dict[str, Any] | None = None
+    if chain_by_idx is not None:
+        overlap_chain = {
+            **(chain_meta or {}),
+            "active_take": chain_by_idx[best_idx].to_summary(),
+            "takes": [chain_by_idx[c.index].to_summary() for c in candidate_results],
+        }
+    record = EditRecord(
+        edit_id=uuid.uuid4().hex[:10],
+        task=task,
+        instruction=instruction,
+        context=ctx,
+        intensity=span_intensity,
+        vocal_mode=effective_vocal_mode,
+        separation_backend=sep_backend,
+        model_variant=model_variant,
+        candidates=candidate_results,
+        selected_candidate_index=best_idx,
+        preserve_duration=preserve_duration,
+        slice_start_sample=slice_s,
+        vocals_slice=vocals_slice,
+        accomp_slice=accomp_slice,
+        overlap_chain=overlap_chain,
+    )
+    session.current_edit = record
+    session._invalidate_audio_cache()
+    return record
+
+
 def execute_edit(
     session: ProjectSession,
     *,
@@ -465,6 +609,7 @@ def execute_edit(
     whisper_model: str = "small",
     whisper_device: str = "cpu",
     use_whisperx: bool = False,
+    aligner: str | None = None,
     auto_download: bool = False,
 ) -> EditRecord:
     """Run full surgical edit: <=24s slice -> optional vocal isolation -> AuK takes -> verify -> splice."""
@@ -487,28 +632,17 @@ def execute_edit(
             volume_db=volume_db,
             nonverbal_target=nonverbal_target,
         )
-
-        # Lyric Mode always forces Vocal Mode semantics unless explicitly kept speech-only.
-        effective_vocal_mode = vocal_mode or (task == "lyric_edit")
-
-        slice_s = max(0, int(round(ctx.slice_start * sr)))
-        slice_e = min(audio.shape[1], int(round(ctx.slice_end * sr)))
-        slice_audio = audio[:, slice_s:slice_e]
-
-        sep_backend: str | None = None
-        vocals_slice: np.ndarray | None = None
-        accomp_slice: np.ndarray | None = None
-        auk_input_slice = slice_audio
-
-        if effective_vocal_mode:
-            vocals_slice, accomp_slice, sep_backend = separate_vocals_and_accompaniment(
-                slice_audio,
+        slice_s, auk_input_slice, effective_vocal_mode, sep_backend, vocals_slice, accomp_slice = (
+            _prepare_slice_and_stems(
+                audio,
                 sr,
-                variant=model_variant,
+                ctx,
+                task=task,
+                vocal_mode=vocal_mode,
+                model_variant=model_variant,
                 auto_download=auto_download,
             )
-            auk_input_slice = vocals_slice
-
+        )
         takes = generate_candidates(
             auk_input_slice,
             sr,
@@ -519,75 +653,32 @@ def execute_edit(
             seeds=seeds,
             auto_download=auto_download,
         )
-
-        verifications = verify_and_rank_candidates(
-            takes,
-            ctx,
+        return _verify_splice_and_record(
+            session,
+            audio,
+            sr,
+            ctx=ctx,
             task=task,
+            instruction=instruction,
+            span_intensity=span_intensity,
+            takes=takes,
             new_text=new_text,
+            effective_vocal_mode=effective_vocal_mode,
+            sep_backend=sep_backend,
+            vocals_slice=vocals_slice,
+            accomp_slice=accomp_slice,
+            slice_s=slice_s,
+            model_variant=model_variant,
+            fade_ms=fade_ms,
+            preserve_duration=preserve_duration,
+            eq_strength=eq_strength,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
             whisper_model=whisper_model,
             whisper_device=whisper_device,
             use_whisperx=use_whisperx,
-            language=session.transcript.language,
+            aligner=aligner,
         )
-        take_by_idx = {t.index: t for t in takes}
-
-        candidate_results: list[CandidateResult] = []
-        for ver in verifications:
-            take = take_by_idx[ver.candidate_index]
-            patched_full, metrics = _splice_candidate_audio(
-                audio,
-                sr,
-                ctx,
-                take.audio_24k,
-                take.sample_rate,
-                ver,
-                task=task,
-                effective_vocal_mode=effective_vocal_mode,
-                vocals_slice=vocals_slice,
-                accomp_slice=accomp_slice,
-                slice_s=slice_s,
-                fade_ms=fade_ms,
-                preserve_duration=preserve_duration,
-                eq_strength=eq_strength,
-                start_offset_ms=start_offset_ms,
-                end_offset_ms=end_offset_ms,
-            )
-
-            peaks = compute_waveform_peaks(patched_full, sr)
-            candidate_results.append(
-                CandidateResult(
-                    index=take.index,
-                    seed=take.seed,
-                    verification=ver,
-                    metrics=metrics,
-                    patched_audio=patched_full,
-                    peaks=peaks,
-                    gen_audio_24k=take.audio_24k,
-                    gen_sr=take.sample_rate,
-                )
-            )
-
-        best_idx = candidate_results[0].index
-        record = EditRecord(
-            edit_id=uuid.uuid4().hex[:10],
-            task=task,
-            instruction=instruction,
-            context=ctx,
-            intensity=span_intensity,
-            vocal_mode=effective_vocal_mode,
-            separation_backend=sep_backend,
-            model_variant=model_variant,
-            candidates=candidate_results,
-            selected_candidate_index=best_idx,
-            preserve_duration=preserve_duration,
-            slice_start_sample=slice_s,
-            vocals_slice=vocals_slice,
-            accomp_slice=accomp_slice,
-        )
-        session.current_edit = record
-        session._invalidate_audio_cache()
-        return record
 
 
 def resplice_pending_edit(
@@ -635,15 +726,174 @@ def resplice_pending_edit(
         return edit
 
 
+def execute_overlap_chained_edit(
+    session: ProjectSession,
+    *,
+    start_word_idx: int,
+    end_word_idx: int,
+    task: EditTask,
+    new_text: str | None = None,
+    anchor: str | None = None,
+    remove_side: str | None = None,
+    pitch_semitones: int | None = None,
+    speed_factor: float | None = None,
+    volume_db: int | None = None,
+    nonverbal_target: str | None = None,
+    vocal_mode: bool = False,
+    model_variant: ModelVariant = "flash",
+    num_takes: int = 2,
+    seeds: list[int] | None = None,
+    preserve_duration: bool = True,
+    fade_ms: float = 35.0,
+    eq_strength: float = 0.65,
+    start_offset_ms: float = 0.0,
+    end_offset_ms: float = 0.0,
+    whisper_model: str = "small",
+    whisper_device: str = "cpu",
+    use_whisperx: bool = False,
+    aligner: str | None = None,
+    max_chunk_sec: float = DEFAULT_CHAIN_MAX_CHUNK_SEC,
+    overlap_sec: float = DEFAULT_CHAIN_OVERLAP_SEC,
+    auto_download: bool = False,
+) -> EditRecord:
+    """Apply a >24s non-content edit via boundary-conditioned overlap-add chaining across AuK chunks."""
+    if task in CONTENT_EDIT_TASKS:
+        raise ValueError(
+            "Content/lyric word replacement across >24s spans must be applied to individual phrase splits "
+            "so each replacement phrase aligns cleanly."
+        )
+    with session.lock:
+        audio = session.working_audio
+        sr = session.sample_rate
+        total_dur = audio.shape[1] / float(sr)
+        words = session.transcript.words
+        pauses = session.transcript.pauses
+        if not words or not (0 <= start_word_idx <= end_word_idx < len(words)):
+            raise ValueError(
+                f"Word indices [{start_word_idx}, {end_word_idx}] out of range for {len(words)} words."
+            )
+
+        raw_span_dur = max(0.0, words[end_word_idx].end - words[start_word_idx].start)
+        ctx = compute_context_window(
+            words,
+            pauses,
+            audio,
+            sr,
+            total_dur,
+            start_word_idx,
+            end_word_idx,
+            max_window_sec=max(MAX_CONTEXT_WINDOW_SEC, raw_span_dur + 4.0),
+            target_pad_sec=2.0,
+            enforce_span_limit=False,
+        )
+        resolved_anchor, resolved_side = _resolve_task_anchor(task, ctx, anchor, remove_side)
+        instruction = build_auk_instruction(
+            task,
+            old_text=ctx.selected_text,
+            new_text=new_text,
+            anchor=resolved_anchor,
+            remove_side=resolved_side,
+            pitch_semitones=pitch_semitones,
+            speed_factor=speed_factor,
+            volume_db=volume_db,
+            nonverbal_target=nonverbal_target,
+        )
+        s_idx = max(0, int(round(ctx.span_start * sr)))
+        e_idx = min(audio.shape[1], int(round(ctx.span_end * sr)))
+        span_intensity = analyze_vocal_intensity(audio[:, s_idx:e_idx], sr)
+
+        slice_s, auk_input_slice, effective_vocal_mode, sep_backend, vocals_slice, accomp_slice = (
+            _prepare_slice_and_stems(
+                audio,
+                sr,
+                ctx,
+                task=task,
+                vocal_mode=vocal_mode,
+                model_variant=model_variant,
+                auto_download=auto_download,
+            )
+        )
+        pause_centers_in_slice = [
+            p.center - ctx.slice_start
+            for p in pauses
+            if ctx.slice_start < p.center < ctx.slice_end
+        ]
+        gen_ratio = (1.0 / snap_speed_factor(speed_factor or 1.25)) if task == "speed" else 1.0
+        takes, chains = generate_chained_candidates(
+            auk_input_slice,
+            sr,
+            instruction,
+            variant=model_variant,
+            num_takes=num_takes,
+            seeds=seeds,
+            max_chunk_sec=max_chunk_sec,
+            overlap_sec=overlap_sec,
+            pause_centers_sec=pause_centers_in_slice,
+            auto_download=auto_download,
+            gen_seconds_ratio=gen_ratio,
+        )
+        return _verify_splice_and_record(
+            session,
+            audio,
+            sr,
+            ctx=ctx,
+            task=task,
+            instruction=instruction,
+            span_intensity=span_intensity,
+            takes=takes,
+            new_text=new_text,
+            effective_vocal_mode=effective_vocal_mode,
+            sep_backend=sep_backend,
+            vocals_slice=vocals_slice,
+            accomp_slice=accomp_slice,
+            slice_s=slice_s,
+            model_variant=model_variant,
+            fade_ms=fade_ms,
+            preserve_duration=preserve_duration,
+            eq_strength=eq_strength,
+            start_offset_ms=start_offset_ms,
+            end_offset_ms=end_offset_ms,
+            whisper_model=whisper_model,
+            whisper_device=whisper_device,
+            use_whisperx=use_whisperx,
+            aligner=aligner,
+            chain_by_idx={c.index: c for c in chains},
+            chain_meta={"max_chunk_sec": float(max_chunk_sec), "overlap_sec": float(overlap_sec)},
+        )
+
+
 def execute_batch_split_edit(
     session: ProjectSession,
     *,
     start_word_idx: int,
     end_word_idx: int,
     task: EditTask,
+    use_overlap_chain: bool = False,
     **edit_kwargs: Any,
 ) -> dict[str, Any]:
-    """Automatically split a >24s selection at pauses and apply edits sequentially."""
+    """Automatically split a >24s selection at pauses and apply edits sequentially (or overlap-chain)."""
+    if use_overlap_chain:
+        rec = execute_overlap_chained_edit(
+            session,
+            start_word_idx=start_word_idx,
+            end_word_idx=end_word_idx,
+            task=task,
+            **edit_kwargs,
+        )
+        payload = commit_pending_edit(session, realign=False)
+        payload["overlap_chain"] = rec.overlap_chain
+        payload["batch_splits"] = [
+            {
+                "start_sec": chunk["start_sec"],
+                "end_sec": chunk["end_sec"],
+                "duration_sec": chunk["duration_sec"],
+                "instruction": rec.instruction,
+                "winner_score": round(rec.active_candidate.verification.overall_score, 4),
+            }
+            for chunk in (rec.overlap_chain or {}).get("active_take", {}).get("chunks", [])
+        ]
+        return payload
+
     if task in CONTENT_EDIT_TASKS:
         raise ValueError(
             "Content/lyric word replacement across >24s spans must be applied to individual phrase splits "
@@ -792,6 +1042,7 @@ def commit_pending_edit(
     realign: bool = False,
     whisper_model: str = "small",
     use_whisperx: bool = False,
+    aligner: str | None = None,
 ) -> dict[str, Any]:
     """Commit the active candidate to `working_audio` and push previous state onto undo stack."""
     with session.lock:
@@ -823,6 +1074,7 @@ def commit_pending_edit(
                 device="cpu",
                 language=session.transcript.language,
                 use_whisperx=use_whisperx,
+                aligner=aligner,
             )
         else:
             session.transcript = _update_transcript_after_commit(

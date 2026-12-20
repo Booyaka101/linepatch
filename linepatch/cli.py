@@ -30,6 +30,12 @@ def _add_common_runtime_flags(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument("--language", default=None, help="Optional ISO language code for Whisper alignment (e.g. en)")
     subparser.add_argument("--whisperx", action="store_true", help="Refine timestamps with optional whisperx")
+    subparser.add_argument(
+        "--aligner",
+        choices=["none", "whisperx", "qwen3"],
+        default=None,
+        help="Optional forced-aligner backend for tighter word boundary snapping: qwen3 (Apache-2.0) or whisperx",
+    )
     subparser.add_argument("--auto-download", action="store_true", help="Download missing AuK/Qwen weights automatically")
     subparser.add_argument("--json", action="store_true", help="Print structured JSON summary")
 
@@ -99,6 +105,17 @@ def _build_parser() -> argparse.ArgumentParser:
     patch_p.add_argument("--volume", type=int, default=None, help="Volume delta (+/-5, 10, 15 dB)")
     patch_p.add_argument("--nonverbal", default="breaths", help="Nonverbal sound (breaths, coughs, laughs, sigh)")
     patch_p.add_argument("--split-long", action="store_true", help="Auto-split spans >24s at pauses and patch sequentially")
+    patch_p.add_argument(
+        "--overlap-chain",
+        action="store_true",
+        help="Chain >24s non-content spans with boundary-conditioned overlap-add cosine crossfades",
+    )
+    patch_p.add_argument(
+        "--overlap-sec",
+        type=float,
+        default=1.5,
+        help="Overlap conditioning window in seconds for --overlap-chain (default: 1.5)",
+    )
     patch_p.add_argument("--vocal-mode", action="store_true", help="Isolate vocals and remix with original accompaniment")
     patch_p.add_argument("--model", choices=["flash", "base"], default="flash", help="AuK model variant")
     patch_p.add_argument("--takes", type=int, default=2, action=_ExplicitStoreAction, help="Number of candidate seeds to generate & rank")
@@ -138,6 +155,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     from linepatch.pipeline import (
         execute_batch_split_edit,
         execute_edit,
+        execute_overlap_chained_edit,
         export_session_audio,
         load_project,
         resolve_span_indices,
@@ -159,6 +177,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         whisper_device=args.whisper_device,
         language=args.language,
         use_whisperx=args.whisperx,
+        aligner=args.aligner,
     )
     s_word, e_word = resolve_span_indices(
         session,
@@ -189,8 +208,32 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         end_offset_ms=args.end_offset_ms,
         whisper_model=args.whisper_model,
         use_whisperx=args.whisperx,
+        aligner=args.aligner,
         auto_download=args.auto_download,
     )
+    if args.overlap_chain:
+        record = execute_overlap_chained_edit(
+            session,
+            overlap_sec=args.overlap_sec,
+            **shared_kwargs,
+        )
+        if args.take is not None:
+            record = select_candidate(session, args.take - 1)
+        out_path = export_session_audio(session, args.output)
+        payload = {
+            "output": str(out_path),
+            "media_info": session.media_info.to_dict(),
+            "edit": record.to_dict(),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            chain_info = (record.overlap_chain or {}).get("active_take", {})
+            print(
+                f"Overlap-chained {chain_info.get('num_chunks', 1)} chunk(s) "
+                f"(all_seams_continuous={chain_info.get('all_seams_continuous', True)}) -> {out_path}"
+            )
+        return 0
     if args.split_long:
         batch_payload = execute_batch_split_edit(session, **shared_kwargs)
         out_path = export_session_audio(session, args.output)
@@ -266,6 +309,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             whisper_device=args.whisper_device,
             language=args.language,
             use_whisperx=args.whisperx,
+            aligner=args.aligner,
         )
 
     result = execute_batch_script(

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0 - 2026-12-20
+
+- New: pluggable forced-aligner adapter registry (`ForcedAlignerAdapter`, `register_forced_aligner`, `get_forced_aligner`, `refine_word_timestamps`) and Apache-2.0 `Qwen3ForcedAlignerAdapter` (`Qwen/Qwen3-ForcedAligner-0.6B`, optional `linepatch[qwen3]` extra) in `linepatch.align`, matching `readalign`'s contract with bounded 40-second chunks, outlier shift rejection, monotonic timestamp enforcement, and CUDA cache eviction via `release_whisper_cuda_models()`. Wired `--aligner {none,whisperx,qwen3}` through `linepatch.cli`, `linepatch.pipeline`, `linepatch.verify`, and `linepatch.server`.
+- New: boundary-conditioned overlap-add chaining beyond the 24-second AuK cap (`plan_overlap_chunks`, `measure_and_align_seam`, `cosine_overlap_add`, `generate_chained_candidates` in `linepatch.auk_bridge`; `execute_overlap_chained_edit` and `use_overlap_chain=True` in `linepatch.pipeline`; `--overlap-chain` and `--overlap-sec` in `linepatch.cli`) with pause-snapped `<=24s` chunk tiling, boundary conditioning from the preceding chunk's generated tail, loudness/phase/lag/polarity continuity checks, and raised-cosine crossfades while preserving untouched stereo samples bit-exact.
+
 ## 1.0.0 - 2026-12-15
 
 Initial release of LinePatch (`linepatch`).
