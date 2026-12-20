@@ -542,6 +542,7 @@ def verify_and_rank_candidates(
     whisper_model: str = "small",
     whisper_device: str = "cpu",
     use_whisperx: bool = False,
+    aligner: str | None = None,
     language: str | None = None,
     remove_side: str | None = None,
 ) -> list[CandidateVerification]:
@@ -557,6 +558,7 @@ def verify_and_rank_candidates(
             device=whisper_device,
             language=language,
             use_whisperx=use_whisperx,
+            aligner=aligner,
         )
         cand_side = remove_side
         if cand_side is None and task == "add_nonverbal":

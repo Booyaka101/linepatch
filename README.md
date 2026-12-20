@@ -13,7 +13,8 @@ LinePatch aligns every word with `faster-whisper`, isolates a silence-padded win
 ## Features
 
 - **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo), or open a file directly with `linepatch ui input.wav`. Click any word or Shift-click a 1-10 word span, search transcripts cleanly, and follow the playhead while auditioning.
-- **Pause-bounded `<=24s` slicer & batch splits:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and runs sequential batch patching across all splits for acoustic/enhancement tasks (`--split-long` or UI button).
+- **Pause-bounded `<=24s` slicer, batch splits & overlap-add chaining:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and supports both sequential batch patching (`--split-long`) and boundary-conditioned overlap-add chaining with cosine crossfades and loudness/phase continuity checks (`--overlap-chain`).
+- **Pluggable forced alignment (`--aligner qwen3`):** Optional Apache-2.0 `Qwen/Qwen3-ForcedAligner-0.6B` adapter (`pip install "linepatch[qwen3]"`) sharpens word/syllable boundary snapping alongside `faster-whisper` and optional `whisperx`.
 - **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `Add nonverbal` (`breath`/`cough`/`laugh`/`sigh`), `De-reverb`, `Denoise`, and `Enhance speech`.
 - **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to projection-scaled AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
 - **Two-take round-trip verification & instant switching:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, ranks candidates by target-span WER, context preservation, and slot duration fit, and preloads takes for instant `1`/`2` A/B/C auditioning.
@@ -50,6 +51,7 @@ Optional extras:
 ```powershell
 pip install "linepatch[vocals]"   # BS-RoFormer / MDX stem separation for Vocal Mode
 pip install "linepatch[desktop]"  # Native pywebview desktop window
+pip install "linepatch[qwen3]"    # Optional Apache-2.0 Qwen3-ForcedAligner-0.6B alignment
 pip install "linepatch[whisperx]" # Optional WhisperX forced alignment
 ```
 
