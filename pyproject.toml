@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linepatch"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local-first spoken-word and sung-lyric audio surgery workbench powered by Tencent-Hunyuan/AuK"
 readme = "README.md"
 license = "MIT"
