@@ -1,0 +1,67 @@
+{
+  "title": "LinePatch",
+  "repo_slug": "linepatch",
+  "category": "AUDIO SURGERY",
+  "meta_right": "v1.1.0 · PYTHON / AUK · MIT",
+  "tagline": "Local spoken-word and sung-lyric audio surgery workbench powered by AuK.",
+  "schematic": "audio",
+  "status": "ok",
+  "metrics": [
+    ["PEAK VRAM", "~16.8 GiB (offload)"],
+    ["SLICE WINDOW", "24s + overlap-chain"],
+    ["AUDIO FORMAT", "Up to 48 kHz stereo"],
+    ["SURGERY OPS", "13 tasks · PyPI"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "RELEASE V1.1.0"},
+    {"label": "ARCHITECTURE"}
+  ],
+  "pipeline": [
+    {
+      "title": "Align",
+      "lines": ["faster-whisper / qwen3", "pause-bounded <=24s"]
+    },
+    {
+      "title": "Isolate",
+      "lines": ["silence-padded slice", "BS-RoFormer vocal stem"]
+    },
+    {
+      "title": "AuK Surgery",
+      "lines": ["AuK-Flash cpu_offload", "2-take seed generation"],
+      "accent": true
+    },
+    {
+      "title": "Verify",
+      "lines": ["round-trip ASR rank", "target WER & slot fit"]
+    },
+    {
+      "title": "Splice",
+      "lines": ["EQ tilt + 12kHz air", "35ms xfade · bit-exact"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "RTX 4090 24GB / DEMO RUN",
+    "rows": [
+      {"label": "AuK-Flash VRAM (offload)", "pct": 0.70, "value": "~16.8 GiB / 24 GiB", "tone": "accent"},
+      {"label": "No-offload baseline", "pct": 1.00, "value": "~25 GiB (OOM)", "tone": "neutral"},
+      {"label": "Single-slice window", "pct": 0.60, "value": "24.0 s (+chain)", "tone": "neutral"},
+      {"label": "Demo Take #1 score", "pct": 1.00, "value": "1.000 (WER 0.00)", "tone": "forest"}
+    ]
+  },
+  "demo": {
+    "title": "linepatch · powershell",
+    "lines": [
+      {"kind": "cmd", "text": "linepatch patch content_demo.wav --span \"victory\" --replace \"triumph\" -o patched.wav"},
+      {"kind": "out", "text": "Patched 'victory' -> 'triumph'"},
+      {"kind": "dim", "text": "Instruction: Replace 'victory' with 'triumph'."},
+      {"kind": "dim", "text": "Slice: [0.00s - 6.93s] (6.93s <= 24s)"},
+      {"kind": "accent", "text": "Winner: Take #1 (seed=42, score=1.000, target_WER=0.00, LUFS=-35.0)"},
+      {"kind": "ok", "text": "Saved: patched.wav"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "linepatch"
+  }
+}
