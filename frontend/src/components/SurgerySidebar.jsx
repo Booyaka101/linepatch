@@ -293,19 +293,28 @@ export default function SurgerySidebar({
         />
       </label>
 
-      {preview && (
-        <div className="instruction-preview">
-          <div style={{ marginBottom: 4, color: 'var(--text-primary)', fontWeight: 600 }}>
-            Context Window ({preview.context.slice_duration.toFixed(2)}s ≤ 24.0s)
+      {preview && (() => {
+        const exceedsWindow = preview.context.slice_duration > 24.0;
+        return (
+          <div className="instruction-preview">
+            <div
+              style={{
+                marginBottom: 4,
+                color: exceedsWindow ? 'var(--accent-danger)' : 'var(--text-primary)',
+                fontWeight: 600,
+              }}
+            >
+              Context Window ({preview.context.slice_duration.toFixed(2)}s {exceedsWindow ? '> 24.0s limit' : '≤ 24.0s'})
+            </div>
+            <div className="mono" style={{ marginBottom: 6 }}>
+              [{formatTime(preview.context.slice_start)} – {formatTime(preview.context.slice_end)}] · target {preview.estimated_gen_seconds.toFixed(2)}s
+            </div>
+            <div className="mono instruction-code">
+              {preview.instruction}
+            </div>
           </div>
-          <div className="mono" style={{ marginBottom: 6 }}>
-            [{formatTime(preview.context.slice_start)} – {formatTime(preview.context.slice_end)}] · target {preview.estimated_gen_seconds.toFixed(2)}s
-          </div>
-          <div className="mono instruction-code">
-            {preview.instruction}
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {previewError && (
         <div className="banner banner-warn" role="status" style={{ marginBottom: 10 }}>

@@ -98,7 +98,7 @@ export default function TranscriptView({
           <h2 id="transcript-heading" className="panel-title">Interactive Transcript</h2>
         </div>
         <p style={{ color: 'var(--text-muted)', margin: 0, fontSize: '0.9rem' }}>
-          Load an audio or video file to generate word-level timestamps (`faster-whisper`) and pause anchors.
+          Load an audio or video file to generate word-level timestamps (faster-whisper) and pause anchors.
         </p>
       </section>
     );
