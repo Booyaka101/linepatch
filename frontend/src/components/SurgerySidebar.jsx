@@ -327,7 +327,7 @@ export default function SurgerySidebar({
               max="8"
               step="0.25"
               value={overlapSec}
-              onChange={(e) => onOverlapSecChange(Number(e.target.value))}
+              onChange={(e) => onOverlapSecChange(e.target.value === '' ? '' : Number(e.target.value))}
               style={{ width: 90, minBlockSize: 30, padding: '4px 8px' }}
             />
           </div>

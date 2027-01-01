@@ -366,19 +366,13 @@ def create_app(
             fade_ms=req.fade_ms,
             eq_strength=req.eq_strength,
         )
-        return {
-            "edit": record.to_dict(),
-            "patched_peaks": record.active_candidate.peaks,
-        }
+        return _edit_response(record)
 
     @app.post("/api/audition")
     def audition(req: AuditionRequest) -> dict[str, Any]:
         session = app.state.store.get(req.project_id)
         record = select_candidate(session, req.candidate_index)
-        return {
-            "edit": record.to_dict(),
-            "patched_peaks": record.active_candidate.peaks,
-        }
+        return _edit_response(record)
 
     @app.post("/api/commit")
     def commit(req: CommitRequest) -> dict[str, Any]:

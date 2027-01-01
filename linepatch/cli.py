@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from linepatch import __version__
-from linepatch.exceptions import LinePatchError, MediaLoadError
+from linepatch.exceptions import LinePatchError
 
 
 class _ExplicitStoreAction(argparse.Action):

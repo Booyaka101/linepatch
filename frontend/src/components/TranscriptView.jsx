@@ -220,7 +220,7 @@ export default function TranscriptView({
                         max="8"
                         step="0.25"
                         value={overlapSec}
-                        onChange={(e) => onOverlapSecChange?.(Number(e.target.value))}
+                        onChange={(e) => onOverlapSecChange?.(e.target.value === '' ? '' : Number(e.target.value))}
                         style={{ width: 72, minBlockSize: 28, padding: '2px 6px' }}
                       />
                       <span>s</span>
