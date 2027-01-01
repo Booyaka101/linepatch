@@ -537,7 +537,7 @@ def create_app(
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found.")
             if full_path:
-                candidate = (static_root / full_path).resolve()
+                candidate = (static_root / full_path.replace("\\", "/")).resolve()
                 if not candidate.is_relative_to(static_root):
                     raise HTTPException(status_code=404, detail="Not found.")
                 if candidate.is_file():
