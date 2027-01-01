@@ -652,6 +652,35 @@ def get_forced_aligner(name: str) -> ForcedAlignerAdapter:
     return _FORCED_ALIGNER_REGISTRY[key]
 
 
+def inspect_aligners() -> list[dict[str, Any]]:
+    """Report supported forced-aligner backends and whether optional extras are installed."""
+    import importlib.util
+
+    qwen3_ok = importlib.util.find_spec("qwen_asr") is not None
+    whisperx_ok = importlib.util.find_spec("whisperx") is not None
+    return [
+        {
+            "id": "none",
+            "label": "None (faster-whisper)",
+            "installed": True,
+            "extra": None,
+        },
+        {
+            "id": "qwen3",
+            "label": "Qwen3 (Apache-2.0)",
+            "installed": qwen3_ok,
+            "extra": "linepatch[qwen3]",
+            "model_id": QWEN3_MODEL_ID,
+        },
+        {
+            "id": "whisperx",
+            "label": "WhisperX",
+            "installed": whisperx_ok,
+            "extra": "linepatch[whisperx]",
+        },
+    ]
+
+
 def refine_word_timestamps(
     words: Sequence[WordToken],
     mono_16k: np.ndarray,

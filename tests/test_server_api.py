@@ -5,12 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
 from linepatch.align import PauseSpan, TranscriptResult, WordToken
 from linepatch.auk_bridge import CandidateTake
-from linepatch.server import create_app
+from linepatch.exceptions import UnsupportedMediaError
+from linepatch.media import resample_audio, validate_media_or_archive_path
+from linepatch.project_io import load_project_archive, save_project_archive
+from linepatch.server import create_app, serve_workbench
 
 
 def _write_test_wav(path: Path, sr: int = 48000, sec: float = 3.0) -> Path:
@@ -318,3 +322,194 @@ def test_rest_api_batch_split_over_24s(tmp_path: Path, monkeypatch):
     assert len(payload["batch_splits"]) >= 2
     assert all(chunk["duration_sec"] <= 24.0 for chunk in payload["batch_splits"])
     assert payload["undo_depth"] == len(payload["batch_splits"])
+
+
+def test_serve_workbench_accepts_zip_archive_and_preserves_autoload(tmp_path: Path, monkeypatch):
+    wav_path = _write_test_wav(tmp_path / "session_src.wav", sr=48000, sec=2.0)
+    words = [WordToken(0, "hello", 0.2, 0.6, 0.99), WordToken(1, "world", 0.7, 1.1, 0.99)]
+
+    def fake_transcribe(audio_or_path, sr=None, **kwargs):
+        return TranscriptResult(
+            language="en",
+            language_probability=0.99,
+            text="hello world",
+            words=words,
+            pauses=[PauseSpan(0.6, 0.7, 0.1, 0.65)],
+            backend="mock-whisper",
+        )
+
+    def fake_gen(slice_audio, sr, instruction, gen_seconds, **kwargs):
+        n24 = int(round(gen_seconds * 24000))
+        return [
+            CandidateTake(0, 42, instruction, gen_seconds, np.zeros(n24, dtype=np.float32), 24000, gen_seconds),
+        ]
+
+    monkeypatch.setattr("linepatch.pipeline.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.verify.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.pipeline.generate_candidates", fake_gen)
+
+    base_client = TestClient(create_app())
+    pid = base_client.post("/api/load", json={"path": str(wav_path)}).json()["project_id"]
+    base_client.post("/api/edit", json={"project_id": pid, "start_word_idx": 0, "end_word_idx": 0, "task": "replace", "new_text": "hey"})
+    base_client.post("/api/commit", json={"project_id": pid, "realign": False})
+
+    zip_path = tmp_path / "session.linepatch.zip"
+    r_save = base_client.post("/api/project/save", json={"project_id": pid, "output_path": str(zip_path)})
+    assert r_save.status_code == 200
+    assert zip_path.is_file()
+
+    # Shared helper accepts .zip and rejects unsupported extensions.
+    assert validate_media_or_archive_path(zip_path) == zip_path.resolve()
+    bad_txt = tmp_path / "notes.txt"
+    bad_txt.write_text("nope", encoding="utf-8")
+    with pytest.raises(UnsupportedMediaError):
+        validate_media_or_archive_path(bad_txt)
+
+    captured: dict[str, object] = {}
+
+    def fake_uvicorn_run(app, host, port, log_level):
+        captured["app"] = app
+
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", fake_uvicorn_run)
+    serve_workbench(host="127.0.0.1", port=8491, open_browser=False, initial_file=zip_path)
+
+    client = TestClient(captured["app"])
+    health = client.get("/api/health").json()
+    assert Path(health["initial_file"]) == zip_path.resolve()
+    assert {a["id"] for a in health["aligners"]} == {"none", "qwen3", "whisperx"}
+    assert all(isinstance(a["installed"], bool) for a in health["aligners"])
+
+    opened = client.post("/api/project/open", json={"path": health["initial_file"]})
+    assert opened.status_code == 200
+    data = opened.json()
+    assert data["undo_depth"] == 1
+    assert data["media_info"]["filename"] == "session_src.wav"
+    assert len(data["transcript"]["words"]) == 2
+
+    # Unsupported extension still rejected by serve_workbench.
+    with pytest.raises(UnsupportedMediaError):
+        serve_workbench(open_browser=False, initial_file=bad_txt)
+
+
+def test_rest_api_overlap_chain_endpoint_and_aligner_forwarding(tmp_path: Path, monkeypatch):
+    long_wav = _write_test_wav(tmp_path / "chain_36s.wav", sr=16000, sec=36.0)
+    words = [WordToken(i, f"word{i}", 0.5 + i * 0.55, 0.85 + i * 0.55, 0.98) for i in range(60)]
+    pauses = [PauseSpan(w.end, words[i + 1].start, 0.2, w.end + 0.1) for i, w in enumerate(words[:-1])]
+    transcript = TranscriptResult(
+        language="en",
+        language_probability=0.99,
+        text=" ".join(w.text for w in words),
+        words=words,
+        pauses=pauses,
+        backend="mock-whisper+qwen3",
+    )
+    seen_aligners: list[str | None] = []
+
+    def fake_transcribe(audio_or_path, sr=None, **kwargs):
+        seen_aligners.append(kwargs.get("aligner"))
+        return transcript
+
+    def fake_gen_chunk(chunk_audio, chunk_sr, instruction, gen_seconds, **kwargs):
+        chunk_mono = chunk_audio[0] if chunk_audio.ndim == 2 else chunk_audio
+        assert chunk_mono.size / float(chunk_sr) <= 24.0
+        out_24k = resample_audio(chunk_mono[np.newaxis, :], chunk_sr, 24000)[0] * 0.9
+        seeds = kwargs.get("seeds") or [42]
+        return [
+            CandidateTake(0, int(seeds[0]), instruction, gen_seconds, out_24k.astype(np.float32), 24000, out_24k.size / 24000.0)
+        ]
+
+    monkeypatch.setattr("linepatch.pipeline.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.verify.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.auk_bridge.generate_candidates", fake_gen_chunk)
+
+    client = TestClient(create_app())
+    r_load = client.post("/api/load", json={"path": str(long_wav), "aligner": "qwen3"})
+    assert r_load.status_code == 200
+    pid = r_load.json()["project_id"]
+
+    # Content replacement on >24s fails cleanly.
+    r_bad = client.post(
+        "/api/edit-overlap-chain",
+        json={"project_id": pid, "start_word_idx": 0, "end_word_idx": 59, "task": "replace", "new_text": "nope"},
+    )
+    assert r_bad.status_code == 400
+
+    r_chain = client.post(
+        "/api/edit-overlap-chain",
+        json={
+            "project_id": pid,
+            "start_word_idx": 1,
+            "end_word_idx": 58,
+            "task": "dereverb",
+            "overlap_sec": 1.5,
+            "aligner": "qwen3",
+            "num_takes": 2,
+            "seeds": [42, 77],
+        },
+    )
+    assert r_chain.status_code == 200
+    payload = r_chain.json()
+    assert "patched_peaks" in payload
+    chain = payload["edit"]["overlap_chain"]
+    assert chain["overlap_sec"] == 1.5
+    assert chain["active_take"]["num_chunks"] >= 2
+    assert chain["active_take"]["all_seams_continuous"] is True
+    assert seen_aligners.count("qwen3") >= 3
+
+    # Switching candidate updates overlap_chain.active_take to match selected seed.
+    alt_idx = 1 if payload["edit"]["selected_candidate_index"] == 0 else 0
+    r_aud = client.post("/api/audition", json={"project_id": pid, "candidate_index": alt_idx})
+    assert r_aud.status_code == 200
+    assert r_aud.json()["edit"]["overlap_chain"]["active_take"]["index"] == alt_idx
+
+    r_com = client.post("/api/commit", json={"project_id": pid, "realign": False})
+    assert r_com.status_code == 200
+    assert r_com.json()["history"][-1]["overlap_chain"]["active_take"]["index"] == alt_idx
+
+
+def test_spectrogram_cache_isolation_spa_containment_and_loopback_cors(tmp_path: Path, monkeypatch):
+    wav_path = _write_test_wav(tmp_path / "hardening.wav", sr=16000, sec=4.0)
+    words = [WordToken(0, "one", 0.1, 0.5, 0.99), WordToken(1, "two", 0.6, 1.0, 0.99)]
+
+    def fake_transcribe(audio_or_path, sr=None, **kwargs):
+        return TranscriptResult("en", 0.99, "one two", words, [PauseSpan(0.5, 0.6, 0.1, 0.55)], "mock")
+
+    monkeypatch.setattr("linepatch.pipeline.transcribe_audio", fake_transcribe)
+    app = create_app()
+    client = TestClient(app)
+    pid = client.post("/api/load", json={"path": str(wav_path)}).json()["project_id"]
+    session = app.state.store.get(pid)
+
+    # Populate spectrogram cache with 14 distinct slices (cap 12) and WAV cache with 8 keys (cap 6).
+    for i in range(14):
+        s = i * 0.1
+        e = s + 0.5
+        r_spec = client.get(f"/api/spectrogram/{pid}/original?start_sec={s:.2f}&end_sec={e:.2f}&max_cols=64&n_bins=24")
+        assert r_spec.status_code == 200
+    assert len(session.spectrogram_cache) == 12
+    spec_keys_before = set(session.spectrogram_cache)
+
+    for i in range(8):
+        session.get_cached_wav(f"cand-{i}", session.original_audio, session.sample_rate)
+    assert len(session.audio_cache) == 6
+    assert set(session.spectrogram_cache) == spec_keys_before
+
+    session._invalidate_audio_cache(keep_original=True)
+    assert len(session.spectrogram_cache) == 0
+
+    # Loopback CORS allows localhost/127.0.0.1 and rejects external or lookalike origins.
+    for allowed in ("http://127.0.0.1:8450", "http://localhost:5173"):
+        r_ok = client.get("/api/health", headers={"Origin": allowed})
+        assert r_ok.headers.get("access-control-allow-origin") == allowed
+    for blocked in ("https://evil.example", "http://localhost.evil.com", "http://127.0.0.1.evil.com"):
+        r_blk = client.get("/api/health", headers={"Origin": blocked})
+        assert "access-control-allow-origin" not in r_blk.headers
+
+    # SPA static containment serves index.html and blocks path traversal attempts.
+    assert client.get("/").status_code == 200
+    for traversal in ("/..%2F..%2Fpyproject.toml", "/assets/..%2F..%2Fpyproject.toml", "/..%5C..%5Cpyproject.toml"):
+        r_trav = client.get(traversal)
+        assert r_trav.status_code in (400, 404)
+        assert "[project]" not in r_trav.text

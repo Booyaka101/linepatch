@@ -16,7 +16,8 @@ from typing import Any
 import numpy as np
 
 from linepatch import pipeline
-from linepatch.align import PauseSpan, TranscriptResult, WordToken
+from linepatch.align import ALIGNER_BACKENDS, PauseSpan, TranscriptResult, WordToken
+from linepatch.auk_bridge import DEFAULT_CHAIN_OVERLAP_SEC
 from linepatch.exceptions import LinePatchError
 from linepatch.media import MediaInfo
 from linepatch.verify import IntensityReport
@@ -395,6 +396,25 @@ def _format_edit_row(
     return "| " + " | ".join(cells) + " |"
 
 
+def _format_overlap_chain_line(label: str, chain: Any) -> str | None:
+    if not isinstance(chain, dict):
+        return None
+    active = chain.get("active_take") if isinstance(chain.get("active_take"), dict) else {}
+    num_chunks = active.get("num_chunks", chain.get("num_chunks"))
+    all_ok = active.get("all_seams_continuous", chain.get("all_seams_continuous"))
+    overlap_sec = chain.get("overlap_sec")
+    parts: list[str] = []
+    if num_chunks is not None:
+        parts.append(f"{num_chunks} chunk(s)")
+    if overlap_sec is not None:
+        parts.append(f"overlap {float(overlap_sec):.2f}s")
+    if all_ok is not None:
+        parts.append("all seams continuous" if all_ok else "seam warning")
+    if not parts:
+        return None
+    return f"- {label}: overlap-chained ({', '.join(parts)})"
+
+
 def build_patch_report_markdown(session: pipeline.ProjectSession) -> str:
     """Render a clean Markdown summary of media specs, committed history, and any pending edit."""
     with session.lock:
@@ -428,6 +448,7 @@ def build_patch_report_markdown(session: pipeline.ProjectSession) -> str:
         lines.append("No committed edits.")
     else:
         lines.extend([header_row, sep_row])
+        chain_notes: list[str] = []
         for idx, item in enumerate(history, start=1):
             cand_idx = item.get("candidate_index")
             take_s = f"#{int(cand_idx) + 1}" if isinstance(cand_idx, int) and not isinstance(cand_idx, bool) else "n/a"
@@ -447,6 +468,11 @@ def build_patch_report_markdown(session: pipeline.ProjectSession) -> str:
                     item.get("instruction"),
                 )
             )
+            note = _format_overlap_chain_line(f"Edit #{idx} ({_md_cell(item.get('task'))})", item.get("overlap_chain"))
+            if note is not None:
+                chain_notes.append(note)
+        if chain_notes:
+            lines.extend(["", *chain_notes])
 
     if current_edit is not None:
         active = current_edit.active_candidate
@@ -472,6 +498,12 @@ def build_patch_report_markdown(session: pipeline.ProjectSession) -> str:
                 ),
             ]
         )
+        pending_note = _format_overlap_chain_line(
+            f"Pending edit ({_md_cell(current_edit.task)})",
+            current_edit.overlap_chain,
+        )
+        if pending_note is not None:
+            lines.extend(["", pending_note])
 
     return "\n".join(lines) + "\n"
 
@@ -514,6 +546,20 @@ def _spec_value(spec: dict[str, Any], primary: str, fallback: str | None = None,
     return default
 
 
+def _normalize_batch_aligner(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} 'aligner' must be a string or null, got {type(value).__name__}.")
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in ALIGNER_BACKENDS:
+        valid = ", ".join(ALIGNER_BACKENDS)
+        raise ValueError(f"{label} has unknown aligner '{value}'. Expected one of: {valid}.")
+    return normalized
+
+
 def execute_batch_script(
     session: pipeline.ProjectSession,
     edits: list[dict[str, Any]],
@@ -521,13 +567,21 @@ def execute_batch_script(
     default_whisper_model: str = "small",
     default_whisper_device: str = "cpu",
     default_use_whisperx: bool = False,
+    default_aligner: str | None = None,
     default_auto_download: bool = False,
 ) -> dict[str, Any]:
     """Execute a sequential list of surgical edit specifications and commit each onto the session."""
+    normalized_default_aligner = _normalize_batch_aligner(default_aligner, "default_aligner")
     specs = _validate_batch_edits(edits)
     applied: list[dict[str, Any]] = []
 
     for i, spec in enumerate(specs):
+        step_label = f"Batch edit #{i + 1}"
+        split_long = bool(spec.get("split_long", False))
+        overlap_chain = bool(spec.get("overlap_chain", False))
+        if split_long and overlap_chain:
+            raise ValueError(f"{step_label} cannot set both 'split_long' and 'overlap_chain'.")
+
         start_word = _spec_value(spec, "start_word", "start_word_idx")
         end_word = _spec_value(spec, "end_word", "end_word_idx")
         raw_occ = spec.get("occurrence")
@@ -558,8 +612,17 @@ def execute_batch_script(
         whisper_model = str(spec.get("whisper_model") or default_whisper_model)
         whisper_device = str(spec.get("whisper_device") or default_whisper_device)
         use_whisperx = bool(spec.get("use_whisperx", default_use_whisperx))
+        aligner = _normalize_batch_aligner(
+            spec.get("aligner", normalized_default_aligner),
+            step_label,
+        )
         auto_download = bool(spec.get("auto_download", default_auto_download))
         task = spec.get("task", "replace")
+
+        raw_overlap_sec = spec.get("overlap_sec", DEFAULT_CHAIN_OVERLAP_SEC)
+        if isinstance(raw_overlap_sec, bool):
+            raise ValueError(f"{step_label} 'overlap_sec' must be a number, got bool.")
+        overlap_sec = float(DEFAULT_CHAIN_OVERLAP_SEC if raw_overlap_sec is None else raw_overlap_sec)
 
         shared_kwargs: dict[str, Any] = dict(
             start_word_idx=s_word,
@@ -584,10 +647,11 @@ def execute_batch_script(
             whisper_model=whisper_model,
             whisper_device=whisper_device,
             use_whisperx=use_whisperx,
+            aligner=aligner,
             auto_download=auto_download,
         )
 
-        if spec.get("split_long"):
+        if split_long:
             batch_payload = pipeline.execute_batch_split_edit(session, **shared_kwargs)
             splits = list(batch_payload.get("batch_splits") or [])
             if splits and len(session.history) >= len(splits):
@@ -603,7 +667,14 @@ def execute_batch_script(
             )
             continue
 
-        record = pipeline.execute_edit(session, **shared_kwargs)
+        if overlap_chain:
+            record = pipeline.execute_overlap_chained_edit(
+                session,
+                overlap_sec=overlap_sec,
+                **shared_kwargs,
+            )
+        else:
+            record = pipeline.execute_edit(session, **shared_kwargs)
         if spec.get("take") is not None:
             record = pipeline.select_candidate(session, int(spec["take"]) - 1)
 
@@ -624,7 +695,7 @@ def execute_batch_script(
 
         active = record.active_candidate
         lufs_shift = round(float(active.metrics.patch_lufs_after - active.metrics.patch_lufs_before), 2)
-        entry = {
+        entry: dict[str, Any] = {
             "step": i,
             "edit_id": record.edit_id,
             "task": record.task,
@@ -639,20 +710,24 @@ def execute_batch_script(
             "gain_applied_db": round(float(active.metrics.gain_applied_db), 2),
             "split_long": False,
         }
+        if record.overlap_chain is not None:
+            entry["overlap_chain"] = copy.deepcopy(record.overlap_chain)
         pipeline.commit_pending_edit(
             session,
             realign=bool(spec.get("realign", False)),
             whisper_model=whisper_model,
             use_whisperx=use_whisperx,
+            aligner=aligner,
         )
         if session.history:
-            session.history[-1].update(
-                {
-                    "score": entry["score"],
-                    "target_wer": entry["target_wer"],
-                    "lufs_shift": entry["lufs_shift"],
-                }
-            )
+            updates: dict[str, Any] = {
+                "score": entry["score"],
+                "target_wer": entry["target_wer"],
+                "lufs_shift": entry["lufs_shift"],
+            }
+            if record.overlap_chain is not None:
+                updates["overlap_chain"] = copy.deepcopy(record.overlap_chain)
+            session.history[-1].update(updates)
         applied.append(entry)
 
     return {

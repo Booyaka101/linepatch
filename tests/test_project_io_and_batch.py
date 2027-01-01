@@ -15,9 +15,14 @@ from linepatch import cli
 from linepatch.align import PauseSpan, TranscriptResult, WordToken
 from linepatch.auk_bridge import CandidateTake
 from linepatch.exceptions import LinePatchError
-from linepatch.media import compute_spectrogram_data
+from linepatch.media import compute_spectrogram_data, resample_audio
 from linepatch.pipeline import commit_pending_edit, execute_edit, load_project
-from linepatch.project_io import build_patch_report_markdown, load_project_archive, save_project_archive
+from linepatch.project_io import (
+    build_patch_report_markdown,
+    execute_batch_script,
+    load_project_archive,
+    save_project_archive,
+)
 from linepatch.server import create_app
 
 
@@ -202,3 +207,111 @@ def test_cli_batch_script_and_ui_archive_preload(tmp_path: Path, monkeypatch, ca
     monkeypatch.setattr("linepatch.server.serve_workbench", lambda **kw: ui_args.update(kw))
     assert cli.main(["ui", str(proj_zip), "--no-browser"]) == 0
     assert Path(ui_args["initial_file"]) == proj_zip.resolve()
+
+
+def test_cli_batch_aligner_forwarding_and_overlap_chain(tmp_path: Path, monkeypatch, capsys):
+    wav_in = _write_stereo_wav(tmp_path / "batch_long.wav", sr=16000, sec=36.0)
+    words = [WordToken(i, f"word{i}", 0.5 + i * 0.55, 0.85 + i * 0.55, 0.98) for i in range(60)]
+    pauses = [PauseSpan(w.end, words[i + 1].start, 0.2, w.end + 0.1) for i, w in enumerate(words[:-1])]
+    transcript = TranscriptResult(
+        language="en",
+        language_probability=0.99,
+        text=" ".join(w.text for w in words),
+        words=words,
+        pauses=pauses,
+        backend="mock-whisper+qwen3",
+    )
+    seen_aligners: list[str | None] = []
+
+    def fake_transcribe(audio_or_path, sr=None, **kwargs):
+        seen_aligners.append(kwargs.get("aligner"))
+        return transcript
+
+    def fake_gen_chunk(chunk_audio, chunk_sr, instruction, gen_seconds, **kwargs):
+        chunk_mono = chunk_audio[0] if chunk_audio.ndim == 2 else chunk_audio
+        assert chunk_mono.size / float(chunk_sr) <= 24.0
+        out_24k = resample_audio(chunk_mono[np.newaxis, :], chunk_sr, 24000)[0] * 0.95
+        seed = (kwargs.get("seeds") or [42])[0]
+        return [
+            CandidateTake(0, int(seed), instruction, gen_seconds, out_24k.astype(np.float32), 24000, out_24k.size / 24000.0)
+        ]
+
+    monkeypatch.setattr("linepatch.pipeline.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.verify.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("linepatch.pipeline.generate_candidates", fake_gen_chunk)
+    monkeypatch.setattr("linepatch.auk_bridge.generate_candidates", fake_gen_chunk)
+
+    script_path = tmp_path / "chain_edits.json"
+    script_path.write_text(
+        json.dumps(
+            [
+                {
+                    "start_word": 1,
+                    "end_word": 58,
+                    "task": "dereverb",
+                    "overlap_chain": True,
+                    "overlap_sec": 1.5,
+                    "num_takes": 1,
+                    "seeds": [42],
+                    "realign": True,
+                },
+                {
+                    "start_word": 2,
+                    "end_word": 3,
+                    "task": "pitch",
+                    "pitch_semitones": 2,
+                    "aligner": "whisperx",
+                    "num_takes": 1,
+                    "seeds": [42],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    report_path = tmp_path / "chain_report.md"
+    rc = cli.main(
+        [
+            "batch",
+            str(wav_in),
+            "-s",
+            str(script_path),
+            "--aligner",
+            "qwen3",
+            "--report",
+            str(report_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["edits_applied"]) == 2
+    chain_entry = payload["edits_applied"][0]["overlap_chain"]
+    assert chain_entry["overlap_sec"] == 1.5
+    assert chain_entry["active_take"]["num_chunks"] >= 2
+    assert chain_entry["active_take"]["all_seams_continuous"] is True
+
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "overlap-chained" in report_text
+    assert "all seams continuous" in report_text
+
+    # load (qwen3), step 1 verify (qwen3), step 1 realign (qwen3), step 2 verify (whisperx)
+    assert seen_aligners == ["qwen3", "qwen3", "qwen3", "whisperx"]
+
+    sess = load_project(wav_in, aligner="qwen3")
+    with pytest.raises(ValueError, match="split_long"):
+        execute_batch_script(
+            sess,
+            [{"start_word": 1, "end_word": 58, "task": "dereverb", "split_long": True, "overlap_chain": True}],
+        )
+    with pytest.raises(ValueError, match="unknown aligner"):
+        execute_batch_script(
+            sess,
+            [{"start_word": 0, "end_word": 1, "task": "dereverb"}],
+            default_aligner="bogus",
+        )
+    with pytest.raises(ValueError, match="unknown aligner"):
+        execute_batch_script(
+            sess,
+            [{"start_word": 0, "end_word": 1, "task": "dereverb", "aligner": "bogus"}],
+        )

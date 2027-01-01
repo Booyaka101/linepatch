@@ -20,13 +20,14 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from linepatch import __version__
-from linepatch.auk_bridge import EditTask
+from linepatch.align import inspect_aligners
+from linepatch.auk_bridge import DEFAULT_CHAIN_OVERLAP_SEC, EditTask
 from linepatch.exceptions import LinePatchError
 from linepatch.media import (
     clamp_time_window,
     compute_spectrogram_data,
     find_ffmpeg_tools,
-    validate_media_path,
+    validate_media_or_archive_path,
 )
 from linepatch.models import (
     ModelVariant,
@@ -42,6 +43,7 @@ from linepatch.pipeline import (
     discard_pending_edit,
     execute_batch_split_edit,
     execute_edit,
+    execute_overlap_chained_edit,
     export_session_audio,
     load_project,
     preview_edit_plan,
@@ -59,6 +61,7 @@ from linepatch.project_io import (
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+LOOPBACK_ORIGIN_REGEX = r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
 
 
 class LoadPathRequest(BaseModel):
@@ -94,6 +97,7 @@ class EditRequest(BaseModel):
     whisper_model: str = "small"
     use_whisperx: bool = False
     aligner: str | None = None
+    overlap_sec: float = Field(default=DEFAULT_CHAIN_OVERLAP_SEC, ge=0.25, le=8.0)
 
 
 class AuditionRequest(BaseModel):
@@ -116,6 +120,7 @@ class CommitRequest(BaseModel):
     whisper_model: str = "small"
     use_whisperx: bool = False
     aligner: str | None = None
+    overlap_sec: float = Field(default=DEFAULT_CHAIN_OVERLAP_SEC, ge=0.25, le=8.0)
 
 
 class ExportRequest(BaseModel):
@@ -171,7 +176,12 @@ def _project_stem(session: ProjectSession) -> str:
     return stem or "project"
 
 
-def _edit_request_kwargs(req: EditRequest, *, include_execution: bool = False) -> dict[str, Any]:
+def _edit_request_kwargs(
+    req: EditRequest,
+    *,
+    include_execution: bool = False,
+    include_overlap: bool = False,
+) -> dict[str, Any]:
     base: dict[str, Any] = {
         "start_word_idx": req.start_word_idx,
         "end_word_idx": req.end_word_idx,
@@ -201,7 +211,16 @@ def _edit_request_kwargs(req: EditRequest, *, include_execution: bool = False) -
                 "aligner": req.aligner,
             }
         )
+    if include_overlap:
+        base["overlap_sec"] = req.overlap_sec
     return base
+
+
+def _edit_response(record: Any) -> dict[str, Any]:
+    return {
+        "edit": record.to_dict(),
+        "patched_peaks": record.active_candidate.peaks,
+    }
 
 
 def create_app(
@@ -227,7 +246,7 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=LOOPBACK_ORIGIN_REGEX,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -258,6 +277,7 @@ def create_app(
             "version": __version__,
             "gpu": inspect_gpu(),
             "models": inspect_cached_models(),
+            "aligners": inspect_aligners(),
             "download": get_download_state(),
             "ffmpeg_ok": ffmpeg_ok,
             "ffmpeg_message": ffmpeg_msg,
@@ -319,15 +339,21 @@ def create_app(
     def run_edit(req: EditRequest) -> dict[str, Any]:
         session = app.state.store.get(req.project_id)
         record = execute_edit(session, **_edit_request_kwargs(req, include_execution=True))
-        return {
-            "edit": record.to_dict(),
-            "patched_peaks": record.active_candidate.peaks,
-        }
+        return _edit_response(record)
 
     @app.post("/api/edit-split")
     def run_edit_split(req: EditRequest) -> dict[str, Any]:
         session = app.state.store.get(req.project_id)
         return execute_batch_split_edit(session, **_edit_request_kwargs(req, include_execution=True))
+
+    @app.post("/api/edit-overlap-chain")
+    def run_edit_overlap_chain(req: EditRequest) -> dict[str, Any]:
+        session = app.state.store.get(req.project_id)
+        record = execute_overlap_chained_edit(
+            session,
+            **_edit_request_kwargs(req, include_execution=True, include_overlap=True),
+        )
+        return _edit_response(record)
 
     @app.post("/api/resplice")
     def resplice(req: RespliceRequest) -> dict[str, Any]:
@@ -429,26 +455,18 @@ def create_app(
         bins_clamped = max(24, min(128, int(n_bins)))
         cache_key = (f"spec:{s:.4f}:{e:.4f}:{cols_clamped}:{bins_clamped}:{variant}", id(audio))
 
-        with session.lock:
-            cached = session.audio_cache.pop(cache_key, None)
-            if cached is not None:
-                session.audio_cache[cache_key] = cached
-                return Response(content=cached, media_type="application/json")
+        def _build_spectrogram() -> bytes:
+            spec = compute_spectrogram_data(
+                audio,
+                session.sample_rate,
+                start_sec=s,
+                end_sec=e,
+                max_cols=cols_clamped,
+                n_bins=bins_clamped,
+            )
+            return json.dumps(spec, separators=(",", ":")).encode("utf-8")
 
-        spec = compute_spectrogram_data(
-            audio,
-            session.sample_rate,
-            start_sec=s,
-            end_sec=e,
-            max_cols=cols_clamped,
-            n_bins=bins_clamped,
-        )
-        payload_bytes = json.dumps(spec, separators=(",", ":")).encode("utf-8")
-        with session.lock:
-            session.audio_cache.pop(cache_key, None)
-            while len(session.audio_cache) >= 12:
-                session.audio_cache.pop(next(iter(session.audio_cache)), None)
-            session.audio_cache[cache_key] = payload_bytes
+        payload_bytes = session.get_cached_spectrogram(cache_key, _build_spectrogram)
         return Response(content=payload_bytes, media_type="application/json")
 
     @app.post("/api/project/save")
@@ -514,8 +532,9 @@ def create_app(
             background=BackgroundTask(tmp_out.unlink, missing_ok=True),
         )
 
-    if STATIC_DIR.is_dir() and (STATIC_DIR / "index.html").is_file():
-        assets_dir = STATIC_DIR / "assets"
+    static_root = STATIC_DIR.resolve()
+    if static_root.is_dir() and (static_root / "index.html").is_file():
+        assets_dir = static_root / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
@@ -523,10 +542,13 @@ def create_app(
         def serve_spa(full_path: str):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found.")
-            candidate = STATIC_DIR / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(STATIC_DIR / "index.html"))
+            if full_path:
+                candidate = (static_root / full_path).resolve()
+                if not candidate.is_relative_to(static_root):
+                    raise HTTPException(status_code=404, detail="Not found.")
+                if candidate.is_file():
+                    return FileResponse(str(candidate))
+            return FileResponse(str(static_root / "index.html"))
 
     return app
 
@@ -555,7 +577,7 @@ def serve_workbench(
     import uvicorn
 
     if initial_file is not None:
-        initial_file = validate_media_path(initial_file).resolve()
+        initial_file = validate_media_or_archive_path(initial_file)
 
     _install_windows_loop_noise_filter()
     url = f"http://{host}:{port}"

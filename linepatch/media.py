@@ -61,12 +61,17 @@ def find_ffmpeg_tools() -> tuple[str, str]:
     return ffmpeg_bin, ffprobe_bin
 
 
-def validate_media_path(path: str | Path) -> Path:
+def _require_existing_file(path: str | Path) -> Path:
     resolved = Path(path).expanduser()
     if not resolved.exists():
         raise MediaLoadError(f"Input file not found: {resolved}", code="file_not_found")
     if not resolved.is_file():
         raise MediaLoadError(f"Input path is not a file: {resolved}", code="not_a_file")
+    return resolved
+
+
+def validate_media_path(path: str | Path) -> Path:
+    resolved = _require_existing_file(path)
     ext = resolved.suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise UnsupportedMediaError(
@@ -74,6 +79,14 @@ def validate_media_path(path: str | Path) -> Path:
             hint="Convert to .wav, .flac, .mp3, .mp4, or .mkv before loading.",
         )
     return resolved
+
+
+def validate_media_or_archive_path(path: str | Path) -> Path:
+    """Validate a supported media file or an existing .zip project archive path."""
+    resolved = _require_existing_file(path)
+    if resolved.suffix.lower() == ".zip":
+        return resolved.resolve()
+    return validate_media_path(resolved).resolve()
 
 
 def _ffprobe_json(path: Path) -> dict[str, Any]:
