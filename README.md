@@ -12,11 +12,11 @@
       <img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34">
     </picture>
   </a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/linepatch/releases/tag/v1.1.0">
+  <a href="https://github.com/Booyaka101/linepatch/releases/tag/v1.2.0">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-      <img alt="Release v1.1.0" src=".github/assets/btn-2-dark.svg" height="34">
+      <img alt="Release v1.2.0" src=".github/assets/btn-2-dark.svg" height="34">
     </picture>
   </a>&nbsp;&nbsp;
   <a href="#pipeline">
@@ -201,14 +201,14 @@ Saved: content_patched.wav
 <summary><strong>Full Feature List</strong></summary>
 
 - **Word-aligned waveform editor:** Load `.wav`, `.mp3`, `.flac`, `.mp4`, or `.mkv` (up to 48 kHz stereo), or open a file directly with `linepatch ui input.wav`. Click any word or Shift-click a 1-10 word span, search transcripts cleanly, and follow the playhead while auditioning.
-- **Pause-bounded `<=24s` slicer, batch splits & overlap-add chaining:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and supports both sequential batch patching (`--split-long`) and boundary-conditioned overlap-add chaining with cosine crossfades and loudness/phase continuity checks (`--overlap-chain`).
-- **Pluggable forced alignment (`--aligner qwen3`):** Optional Apache-2.0 `Qwen/Qwen3-ForcedAligner-0.6B` adapter (`pip install "linepatch[qwen3]"`) sharpens word/syllable boundary snapping alongside `faster-whisper` and optional `whisperx`.
+- **Pause-bounded `<=24s` slicer, batch splits & overlap-add chaining:** Automatically snaps context edges to inter-word silence valleys, suggests pause-bounded phrase splits for `>24s` spans, and supports both sequential batch patching (`--split-long`, UI `Batch Split (>24s)`) and boundary-conditioned overlap-add chaining with cosine crossfades and loudness/phase continuity checks (`--overlap-chain`, `POST /api/edit-overlap-chain`, UI `Overlap-Chain (>24s)` with configurable overlap seconds).
+- **Pluggable forced alignment (`--aligner qwen3`):** Optional Apache-2.0 `Qwen/Qwen3-ForcedAligner-0.6B` adapter (`pip install "linepatch[qwen3]"`) sharpens word/syllable boundary snapping alongside `faster-whisper` and optional `whisperx`. Selectable from the CLI (`patch` and `batch`), FastAPI (`/api/health` reports installed status), and the workbench UI (`None`, `Qwen3 (Apache-2.0)`, `WhisperX`).
 - **Full AuK surgery suite:** `Replace`, `Insert before/after`, `Remove`, `Rewrite sung lyrics` (Vocal Mode), `Pitch (+/-1..3 semitones)`, `Speed`, `Volume (dB)`, `Remove breaths/coughs`, `Add nonverbal` (`breath`/`cough`/`laugh`/`sigh`), `De-reverb`, `Denoise`, and `Enhance speech`.
 - **Vocal Mode stem remixing:** Separates vocals and accompaniment cleanly with `audio-separator` (BS-RoFormer, falling back to projection-scaled AuK separation), edits only the vocal stem, and preserves the original mix outside the edit window.
 - **Two-take round-trip verification & instant switching:** Generates two seeds, runs `faster-whisper` (or optional `whisperx`) on the output, ranks candidates by target-span WER, context preservation, and slot duration fit, and preloads takes for instant `1`/`2` A/B/C auditioning.
 - **Bit-exact stereo preservation, WSOLA time-fit & HF air extension:** Upsamples from 24 kHz mono, applies linear-phase EQ tilt, 12-19.5 kHz studio air synthesis, and LUFS matching (preserving relative loudness for `Volume` edits), performs pitch- and formant-preserving stereo WSOLA timing adjustment plus a 35 ms equal-power raised-cosine crossfade, absorbs minor word deltas in adjacent pause silence, and leaves samples outside the edit window bit-exact.
 - **DAW timeline zoom, spectrogram overlay, fine-trim & edit history:** Toggle `[Wave] [Mix] [Spec]` views (`0 Hz .. Nyquist` with `4 kHz` and `12 kHz air` grid lines), zoom up to `64x` (`Zoom Span`, wheel zoom, horizontal pan scrollbar, time ruler), drag green splice edge handles with live ms readout, re-splice on CPU (`Apply Trim` or `[`/`]`), inspect committed `Patch History` with Undo (`Ctrl+Z`), Redo (`Ctrl+Shift+Z`), Draft Discard, and export Markdown patch reports.
-- **Portable project sessions & multi-edit batch scripts:** Save/reload bit-exact `.linepatch.zip` workspaces (audio buffers, transcript, undo history) in the UI or via `linepatch ui session.linepatch.zip`, and run ordered JSON edit lists headless with `linepatch batch input.wav -s edits.json -o out.wav --report report.md`.
+- **Portable project sessions & multi-edit batch scripts:** Save/reload bit-exact `.linepatch.zip` workspaces (audio buffers, transcript, undo history) in the UI or via `linepatch ui session.linepatch.zip`, and run ordered JSON edit lists headless with `linepatch batch input.wav -s edits.json -o out.wav --aligner qwen3 --report report.md`. Batch edit specs support per-step `aligner`, `overlap_chain`, and `overlap_sec` (mutually exclusive with `split_long`).
 - **Instant A/B & Splice Loop playback:** Synchronized WebAudio dual-buffer player with `Space`/`B` live track flipping, `K` play/pause, `L` tight `Splice (±1.5s)` loop or full slice loop.
 - **Video-safe export:** Exports lossless `.wav`, `.flac`, `.mp3`, or re-muxes `.mp4`/`.mkv` video frames untouched via `ffmpeg -c:v copy`.
 - **Issue #23 shouting detector:** Measures clip RMS, crest factor, and strained upper-mid energy, surfacing an advisory banner when intense yelling approaches upstream AuK intensity limits.
@@ -237,7 +237,7 @@ Other CLI task & batch examples:
 linepatch patch input.wav --span "join us" --task pitch --pitch 2 -o higher.wav
 linepatch patch input.wav --span "Tuesday" --task dereverb -o clean.wav
 linepatch patch podcast.mp4 --span "Tuesday" --replace "Thursday" -o podcast_patched.mp4
-linepatch batch input.wav -s edits.json -o batch_patched.wav --report report.md --project-out session.linepatch.zip
+linepatch batch input.wav -s edits.json -o batch_patched.wav --aligner qwen3 --report report.md --project-out session.linepatch.zip
 ```
 
 </details>
@@ -253,7 +253,7 @@ linepatch batch input.wav -s edits.json -o batch_patched.wav --report report.md 
 **Limitations**
 
 - **License boundary:** LinePatch source code and `Tencent-Hunyuan/AuK` / `AuK-Flash` weights are MIT licensed. `AuK` requires `Qwen/Qwen2.5-Omni-3B` as a frozen condition encoder, which is licensed under the **Qwen Research License** (non-commercial personal and research use only unless you hold a separate commercial license from Alibaba Cloud).
-- **24-second slice cap:** Single edits operate within a `<=24s` silence-padded window. Longer selections show pause-bounded phrase splits (and acoustic/enhancement tasks can be batch-patched sequentially across all splits via `--split-long` or the UI batch button, or chained with `--overlap-chain` and `--overlap-sec`).
+- **24-second slice cap:** Single edits operate within a `<=24s` silence-padded window. Longer selections show pause-bounded phrase splits (and acoustic/enhancement tasks can be batch-patched sequentially via `--split-long` or UI `Batch Split (>24s)`, or chained via `--overlap-chain` / `POST /api/edit-overlap-chain` / UI `Overlap-Chain (>24s)` with configurable overlap seconds).
 - **24 kHz model core:** AuK generates 24 kHz mono latents. LinePatch applies spectral tilt compensation, >12 kHz harmonic air extension, and LUFS matching when splicing back into 40/44.1/48 kHz recordings, though extreme acoustic differences can still be audible under critical studio monitoring.
 - **Shouting / screaming vocals (AuK Issue #23):** Both `AuK` and `AuK-Flash` flatten extreme shouting intensity and pitch elevation. LinePatch flags high-crest strained clips with an advisory banner so you can verify A/B output.
 
