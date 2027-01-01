@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { isNonContentTask } from '../alignerUtils.js';
 
 export function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '00:00.00';
@@ -19,6 +20,9 @@ export default function TranscriptView({
   onSelectWord,
   onApplySplit,
   onBatchSplit,
+  onOverlapChain,
+  overlapSec,
+  onOverlapSecChange,
 }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [followPlayhead, setFollowPlayhead] = useState(true);
@@ -183,16 +187,47 @@ export default function TranscriptView({
       {contextWindow?.needs_phrase_split && contextWindow.split_suggestions?.length > 0 && (
         <div className="banner banner-error" role="alert" style={{ marginBottom: 10, flexDirection: 'column', alignItems: 'flex-start' }}>
           <strong>Selected span exceeds AuK&apos;s 24s context window ({contextWindow.span_duration.toFixed(1)}s). Pick a pause-bounded phrase split:</strong>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {!['replace', 'insert_before', 'insert_after', 'remove', 'lyric_edit'].includes(task) && onBatchSplit && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={onBatchSplit}
-              >
-                Patch All {contextWindow.split_suggestions.length} Splits Sequentially
-              </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            {isNonContentTask(task) && (
+              <>
+                {onBatchSplit && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={onBatchSplit}
+                  >
+                    Batch Split (&gt;24s)
+                  </button>
+                )}
+                {onOverlapChain && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busy}
+                      onClick={onOverlapChain}
+                    >
+                      Overlap-Chain (&gt;24s)
+                    </button>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.78rem' }}>
+                      <span>Overlap</span>
+                      <input
+                        aria-label="Overlap chain seconds"
+                        type="number"
+                        className="input mono"
+                        min="0.25"
+                        max="8"
+                        step="0.25"
+                        value={overlapSec}
+                        onChange={(e) => onOverlapSecChange?.(e.target.value === '' ? '' : Number(e.target.value))}
+                        style={{ width: 72, minBlockSize: 28, padding: '2px 6px' }}
+                      />
+                      <span>s</span>
+                    </label>
+                  </>
+                )}
+              </>
             )}
             {contextWindow.split_suggestions.map((chunk, i) => (
               <button

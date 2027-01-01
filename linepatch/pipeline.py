@@ -8,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -137,6 +137,7 @@ class ProjectSession:
     current_edit: EditRecord | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
     audio_cache: dict[tuple[str, int], bytes] = field(default_factory=dict)
+    spectrogram_cache: dict[tuple[str, int], bytes] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -150,25 +151,52 @@ class ProjectSession:
             self.audio_cache = {k: v for k, v in self.audio_cache.items() if k[0] == "original"}
         else:
             self.audio_cache.clear()
+        self.spectrogram_cache.clear()
+
+    def _get_or_build_lru(
+        self,
+        cache: dict[tuple[str, int], bytes],
+        key: tuple[str, int],
+        builder: Callable[[], bytes],
+        *,
+        max_entries: int,
+    ) -> bytes:
+        with self.lock:
+            cached = cache.pop(key, None)
+            if cached is not None:
+                cache[key] = cached
+                return cached
+        value = builder()
+        with self.lock:
+            cache.pop(key, None)
+            while len(cache) >= max_entries:
+                cache.pop(next(iter(cache)), None)
+            cache[key] = value
+        return value
 
     def get_cached_wav(self, variant_key: str, audio_arr: np.ndarray, sr: int) -> bytes:
         """Return cached PCM_16 WAV bytes for `(variant_key, id(audio_arr))` with a 6-entry LRU cap."""
         from linepatch.media import encode_wav_bytes
 
-        key = (variant_key, id(audio_arr))
-        with self.lock:
-            cached = self.audio_cache.pop(key, None)
-            if cached is not None:
-                self.audio_cache[key] = cached
-                return cached
-        wav_bytes = encode_wav_bytes(audio_arr, sr, subtype="PCM_16")
-        with self.lock:
-            self.audio_cache.pop(key, None)
-            while len(self.audio_cache) >= 6:
-                oldest = next(iter(self.audio_cache))
-                self.audio_cache.pop(oldest, None)
-            self.audio_cache[key] = wav_bytes
-        return wav_bytes
+        return self._get_or_build_lru(
+            self.audio_cache,
+            (variant_key, id(audio_arr)),
+            lambda: encode_wav_bytes(audio_arr, sr, subtype="PCM_16"),
+            max_entries=6,
+        )
+
+    def get_cached_spectrogram(
+        self,
+        cache_key: tuple[str, int],
+        builder: Callable[[], bytes],
+    ) -> bytes:
+        """Return cached spectrogram JSON bytes with a dedicated 12-entry LRU cap."""
+        return self._get_or_build_lru(
+            self.spectrogram_cache,
+            cache_key,
+            builder,
+            max_entries=12,
+        )
 
     def to_load_payload(self) -> dict[str, Any]:
         return {
@@ -205,6 +233,7 @@ class ProjectStore:
                 evicted = self._sessions.pop(oldest_id, None)
                 if evicted is not None:
                     evicted.audio_cache.clear()
+                    evicted.spectrogram_cache.clear()
         return session
 
     def get(self, project_id: str) -> ProjectSession:
@@ -938,7 +967,15 @@ def select_candidate(session: ProjectSession, candidate_index: int) -> EditRecor
         if candidate_index not in valid:
             raise ValueError(f"Candidate {candidate_index} not found (available: {sorted(valid)}).")
         session.current_edit.selected_candidate_index = candidate_index
+        if session.current_edit.overlap_chain is not None:
+            takes_list = session.current_edit.overlap_chain.get("takes") or []
+            matched = next((t for t in takes_list if t.get("index") == candidate_index), None)
+            if matched is not None:
+                session.current_edit.overlap_chain["active_take"] = matched
         session.audio_cache = {k: v for k, v in session.audio_cache.items() if k[0] != "patched"}
+        session.spectrogram_cache = {
+            k: v for k, v in session.spectrogram_cache.items() if not k[0].endswith(":patched")
+        }
         return session.current_edit
 
 
@@ -1053,19 +1090,20 @@ def commit_pending_edit(
         session.undo_stack.append((session.working_audio, session.transcript))
         session.redo_stack.clear()
         session.working_audio = active.patched_audio
-        session.history.append(
-            {
-                "edit_id": edit.edit_id,
-                "task": edit.task,
-                "instruction": edit.instruction,
-                "before": edit.context.selected_text,
-                "after": active.verification.transcribed_target_text or active.verification.expected_target_text,
-                "candidate_index": active.index,
-                "score": round(float(active.verification.overall_score), 4),
-                "target_wer": round(float(active.verification.target_wer), 4),
-                "lufs_shift": round(float(active.metrics.patch_lufs_after - active.metrics.patch_lufs_before), 2),
-            }
-        )
+        history_entry: dict[str, Any] = {
+            "edit_id": edit.edit_id,
+            "task": edit.task,
+            "instruction": edit.instruction,
+            "before": edit.context.selected_text,
+            "after": active.verification.transcribed_target_text or active.verification.expected_target_text,
+            "candidate_index": active.index,
+            "score": round(float(active.verification.overall_score), 4),
+            "target_wer": round(float(active.verification.target_wer), 4),
+            "lufs_shift": round(float(active.metrics.patch_lufs_after - active.metrics.patch_lufs_before), 2),
+        }
+        if edit.overlap_chain is not None:
+            history_entry["overlap_chain"] = dict(edit.overlap_chain)
+        session.history.append(history_entry)
         if realign:
             session.transcript = transcribe_audio(
                 session.working_audio,

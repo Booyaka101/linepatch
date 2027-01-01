@@ -71,7 +71,8 @@ export default function App() {
   const [activeEdit, setActiveEdit] = useState(null);
 
   const [whisperModel, setWhisperModel] = useState('small');
-  const [useWhisperX, setUseWhisperX] = useState(false);
+  const [aligner, setAligner] = useState('none');
+  const [overlapSec, setOverlapSec] = useState(1.5);
 
   const [selection, setSelection] = useState(null);
   const [task, setTask] = useState('replace');
@@ -289,23 +290,29 @@ export default function App() {
   );
 
   const handleLoadPath = useCallback(
-    (path, wm = 'small', wx = false) => {
+    (path, wm = 'small', al = 'none') => {
       if (isArchivePath(path)) {
         return handleOpenProjectPath(path);
       }
+      const nextAligner = al || 'none';
       return runSessionLoad(
         `Loading & transcribing ${path}...`,
         () =>
           fetch('/api/load', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path, whisper_model: wm, use_whisperx: wx }),
+            body: JSON.stringify({
+              path,
+              whisper_model: wm,
+              use_whisperx: nextAligner === 'whisperx',
+              aligner: nextAligner,
+            }),
           }),
         'Load failed',
         {
           onSuccess: () => {
             setWhisperModel(wm);
-            setUseWhisperX(Boolean(wx));
+            setAligner(nextAligner);
           },
         },
       );
@@ -314,14 +321,16 @@ export default function App() {
   );
 
   const handleUploadFile = useCallback(
-    (file, wm, wx) => {
+    (file, wm, al = 'none') => {
       if (isArchivePath(file?.name)) {
         return handleOpenProjectUpload(file);
       }
+      const nextAligner = al || 'none';
       const form = new FormData();
       form.append('file', file);
       form.append('whisper_model', wm);
-      form.append('use_whisperx', String(wx));
+      form.append('use_whisperx', String(nextAligner === 'whisperx'));
+      form.append('aligner', nextAligner);
       return runSessionLoad(
         `Uploading & transcribing ${file.name}...`,
         () => fetch('/api/load-upload', { method: 'POST', body: form }),
@@ -329,7 +338,7 @@ export default function App() {
         {
           onSuccess: () => {
             setWhisperModel(wm);
-            setUseWhisperX(Boolean(wx));
+            setAligner(nextAligner);
           },
         },
       );
@@ -343,17 +352,17 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const urlFile = params.get('file');
     if (urlFile && urlFile.trim()) {
-      handleLoadPath(urlFile.trim(), whisperModel, useWhisperX);
+      handleLoadPath(urlFile.trim(), whisperModel, aligner);
     }
-  }, [handleLoadPath, whisperModel, useWhisperX]);
+  }, [handleLoadPath, whisperModel, aligner]);
 
   // Auto-load backend initial_file (e.g. `linepatch ui <file>`) if nothing loaded yet
   useEffect(() => {
     if (autoLoadTriggeredRef.current || project || busy) return;
     if (health?.initial_file) {
-      handleLoadPath(health.initial_file, whisperModel, useWhisperX);
+      handleLoadPath(health.initial_file, whisperModel, aligner);
     }
-  }, [health?.initial_file, project, busy, handleLoadPath, whisperModel, useWhisperX]);
+  }, [health?.initial_file, project, busy, handleLoadPath, whisperModel, aligner]);
 
   // Live preview of <=24s context window + COOKBOOK instruction
   useEffect(() => {
@@ -598,7 +607,7 @@ export default function App() {
     }
   };
 
-  const buildEditBody = () => ({
+  const buildEditBody = (extra = {}) => ({
     project_id: project.project_id,
     start_word_idx: selection.start,
     end_word_idx: selection.end,
@@ -617,21 +626,23 @@ export default function App() {
     fade_ms: fadeMs,
     eq_strength: eqStrength,
     whisper_model: whisperModel,
-    use_whisperx: useWhisperX,
+    use_whisperx: aligner === 'whisperx',
+    aligner,
+    ...extra,
   });
 
-  const handleRunPatch = async () => {
+  const runPendingEditRequest = async (endpoint, body, loadingMsg, fallbackErr, formatSuccessMsg) => {
     if (!project || !selection) return;
     setBusy(true);
     setErrorMsg(null);
-    setStatusMsg(`Running ${modelVariant === 'flash' ? 'AuK-Flash (4-step)' : 'AuK Base'} across 2 seeds...`);
+    setStatusMsg(loadingMsg);
     try {
-      const res = await fetch('/api/edit', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildEditBody()),
+        body: JSON.stringify(body),
       });
-      const data = await parseJsonResponse(res, 'Patch failed');
+      const data = await parseJsonResponse(res, fallbackErr);
       setActiveEdit(data.edit);
       setPatchedPeaks(data.patched_peaks);
       if (typeof data.redo_depth === 'number') {
@@ -640,12 +651,36 @@ export default function App() {
       setTrimStartMs(0);
       setTrimEndMs(0);
       await preloadCandidateTakes(project.project_id, data.edit);
-      setStatusMsg('Patch complete! Press Spacebar or B to toggle A/B (Original vs Patched) during playback.');
+      setStatusMsg(formatSuccessMsg(data));
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRunPatch = () =>
+    runPendingEditRequest(
+      '/api/edit',
+      buildEditBody(),
+      `Running ${modelVariant === 'flash' ? 'AuK-Flash (4-step)' : 'AuK Base'} across 2 seeds...`,
+      'Patch failed',
+      () => 'Patch complete! Press Spacebar or B to toggle A/B (Original vs Patched) during playback.',
+    );
+
+  const handleOverlapChain = () => {
+    const clampedOverlap = Math.max(0.25, Math.min(8.0, Number(overlapSec) || 1.5));
+    return runPendingEditRequest(
+      '/api/edit-overlap-chain',
+      buildEditBody({ overlap_sec: clampedOverlap }),
+      `Running overlap-add chained surgery (${clampedOverlap.toFixed(2)}s overlap)...`,
+      'Overlap-chain failed',
+      (data) => {
+        const chain = data.edit?.overlap_chain?.active_take;
+        const seamStatus = chain?.all_seams_continuous === false ? 'seam warning' : 'seams continuous';
+        return `Overlap-chained ${chain?.num_chunks || 1} chunk(s) (${seamStatus}). Press Spacebar or B to A/B.`;
+      },
+    );
   };
 
   const handleResplice = async (overrideStartMs = trimStartMs, overrideEndMs = trimEndMs) => {
@@ -765,7 +800,8 @@ export default function App() {
           project_id: project.project_id,
           realign: realignOnCommit,
           whisper_model: whisperModel,
-          use_whisperx: useWhisperX,
+          use_whisperx: aligner === 'whisperx',
+          aligner,
         }),
       });
       const data = await parseJsonResponse(res, 'Commit failed');
@@ -1320,6 +1356,9 @@ export default function App() {
             onSelectWord={handleSelectWord}
             onApplySplit={(s, e) => setSelection({ start: s, end: e })}
             onBatchSplit={handleBatchSplit}
+            onOverlapChain={handleOverlapChain}
+            overlapSec={overlapSec}
+            onOverlapSecChange={setOverlapSec}
           />
         </div>
 
@@ -1345,6 +1384,11 @@ export default function App() {
           onVocalModeChange={setVocalMode}
           modelVariant={modelVariant}
           onModelVariantChange={setModelVariant}
+          aligner={aligner}
+          onAlignerChange={setAligner}
+          aligners={health?.aligners}
+          overlapSec={overlapSec}
+          onOverlapSecChange={setOverlapSec}
           preserveDuration={preserveDuration}
           onPreserveDurationChange={setPreserveDuration}
           trimStartMs={trimStartMs}
@@ -1361,6 +1405,8 @@ export default function App() {
           busy={busy}
           activeEdit={activeEdit}
           onRunPatch={handleRunPatch}
+          onBatchSplit={handleBatchSplit}
+          onOverlapChain={handleOverlapChain}
           onSelectCandidate={handleSelectCandidate}
           onCommit={handleCommit}
           onDiscardDraft={handleDiscardDraft}
@@ -1377,6 +1423,8 @@ export default function App() {
 
       <LoadMediaDialog
         open={loadOpen}
+        aligner={aligner}
+        aligners={health?.aligners}
         onClose={() => setLoadOpen(false)}
         onLoadPath={handleLoadPath}
         onUploadFile={handleUploadFile}

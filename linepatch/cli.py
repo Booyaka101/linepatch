@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from linepatch import __version__
-from linepatch.exceptions import LinePatchError, MediaLoadError
+from linepatch.exceptions import LinePatchError
 
 
 class _ExplicitStoreAction(argparse.Action):
@@ -317,6 +317,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         edits,
         default_whisper_model=args.whisper_model,
         default_use_whisperx=args.whisperx,
+        default_aligner=args.aligner,
         default_auto_download=args.auto_download,
     )
 
@@ -356,16 +357,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 
 
 def _resolve_ui_initial_file(path_value: str) -> Path:
-    candidate = Path(path_value).expanduser()
-    if str(candidate).lower().endswith(".zip"):
-        if not candidate.exists():
-            raise MediaLoadError(f"Input file not found: {candidate}", code="file_not_found")
-        if not candidate.is_file():
-            raise MediaLoadError(f"Input path is not a file: {candidate}", code="not_a_file")
-        return candidate.resolve()
-    from linepatch.media import validate_media_path
+    from linepatch.media import validate_media_or_archive_path
 
-    return validate_media_path(path_value).resolve()
+    return validate_media_or_archive_path(path_value)
 
 
 def _cmd_doctor() -> int:

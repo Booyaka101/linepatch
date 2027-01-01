@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 - 2027-01-01
+
+- Fixed: `linepatch ui session.linepatch.zip` startup crash by extracting `validate_media_or_archive_path()` in `linepatch.media` and reusing it from both `cli._resolve_ui_initial_file` and `server.serve_workbench` while preserving `App.jsx` routing to `POST /api/project/open`.
+- Fixed: `linepatch batch` silently dropping `--aligner`. Threaded `default_aligner` and per-step `aligner` (validated against `ALIGNER_BACKENDS`) through `execute_batch_script()` into `execute_edit`, `execute_batch_split_edit`, `execute_overlap_chained_edit`, and `commit_pending_edit`.
+- New: `overlap_chain` and `overlap_sec` support in `linepatch batch` JSON specs (rejecting `split_long` + `overlap_chain` together with `ValueError`) and overlap-chain continuity summaries in `applied` entries, `session.history`, and Markdown surgery reports.
+- New: wired v1.1.0 forced alignment and `>24s` overlap-add chaining into FastAPI and the React workbench. Added `inspect_aligners()` in `/api/health`, `overlap_sec` on `EditRequest`, `POST /api/edit-overlap-chain`, `overlap_chain["active_take"]` syncing on `select_candidate()`, the `Aligner` selector (`None`, `Qwen3 (Apache-2.0)`, `WhisperX`), and `Batch Split (>24s)` / `Overlap-Chain (>24s)` controls with an overlap seconds input (`1.5s` default). Rebuilt `linepatch/static/` and bumped `frontend/package.json` to `1.2.0`.
+- Hardened: split `ProjectSession.spectrogram_cache` (LRU cap 12, cleared on invalidation and session eviction) from `audio_cache` (cap 6) via shared `_get_or_build_lru()`, restricted `CORSMiddleware` to loopback origins via `allow_origin_regex`, and enforced `is_relative_to(STATIC_DIR.resolve())` containment in `serve_spa()`.
+
 ## 1.1.0 - 2026-12-20
 
 - New: pluggable forced-aligner adapter registry (`ForcedAlignerAdapter`, `register_forced_aligner`, `get_forced_aligner`, `refine_word_timestamps`) and Apache-2.0 `Qwen3ForcedAlignerAdapter` (`Qwen/Qwen3-ForcedAligner-0.6B`, optional `linepatch[qwen3]` extra) in `linepatch.align`, matching `readalign`'s contract with bounded 40-second chunks, outlier shift rejection, monotonic timestamp enforcement, and CUDA cache eviction via `release_whisper_cuda_models()`. Wired `--aligner {none,whisperx,qwen3}` through `linepatch.cli`, `linepatch.pipeline`, `linepatch.verify`, and `linepatch.server`.

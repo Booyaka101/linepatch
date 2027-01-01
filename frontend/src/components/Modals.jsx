@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { getAlignerOptions } from '../alignerUtils.js';
 
 export function LoadMediaDialog({
   open,
+  aligner = 'none',
+  aligners,
   onClose,
   onLoadPath,
   onUploadFile,
@@ -14,7 +17,7 @@ export function LoadMediaDialog({
   const [localPath, setLocalPath] = useState('');
   const [sessionPath, setSessionPath] = useState('');
   const [whisperModel, setWhisperModel] = useState('small');
-  const [useWhisperX, setUseWhisperX] = useState(false);
+  const [selectedAligner, setSelectedAligner] = useState(aligner || 'none');
   const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
@@ -22,10 +25,13 @@ export function LoadMediaDialog({
     if (!dlg) return;
     if (open && !dlg.open) {
       setMode('media');
+      setSelectedAligner(aligner || 'none');
       dlg.showModal();
     }
     if (!open && dlg.open) dlg.close();
-  }, [open]);
+  }, [open, aligner]);
+
+  const alignerOptions = getAlignerOptions(aligners);
 
   const isSessionTab = mode === 'session';
   const activePath = isSessionTab ? sessionPath : localPath;
@@ -41,7 +47,7 @@ export function LoadMediaDialog({
       openZipPath(trimmed);
       return;
     }
-    onLoadPath(trimmed, whisperModel, useWhisperX);
+    onLoadPath(trimmed, whisperModel, selectedAligner);
   };
 
   const handleUploadedFile = (file) => {
@@ -50,7 +56,7 @@ export function LoadMediaDialog({
       openZipFile(file);
       return;
     }
-    onUploadFile(file, whisperModel, useWhisperX);
+    onUploadFile(file, whisperModel, selectedAligner);
   };
 
   const handleDrop = (e) => {
@@ -124,16 +130,20 @@ export function LoadMediaDialog({
                   <option value="large-v3">large-v3 (highest accuracy)</option>
                 </select>
               </div>
-              <div className="field-group" style={{ justifyContent: 'end' }}>
-                <label className="switch-row" htmlFor="whisperx-check" style={{ marginBottom: 0 }}>
-                  <span>Use WhisperX</span>
-                  <input
-                    id="whisperx-check"
-                    type="checkbox"
-                    checked={useWhisperX}
-                    onChange={(e) => setUseWhisperX(e.target.checked)}
-                  />
-                </label>
+              <div className="field-group">
+                <label htmlFor="aligner-select" className="field-label">Aligner</label>
+                <select
+                  id="aligner-select"
+                  className="select"
+                  value={selectedAligner}
+                  onChange={(e) => setSelectedAligner(e.target.value)}
+                >
+                  {alignerOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </>
@@ -295,6 +305,7 @@ export function ModelsDialog({ open, health, onClose, onDownload }) {
   const models = health?.models || {};
   const gpu = health?.gpu || {};
   const dl = health?.download || {};
+  const alignerList = Array.isArray(health?.aligners) ? health.aligners : [];
 
   return (
     <dialog ref={ref} aria-labelledby="models-dialog-title" onCancel={onClose} onClose={onClose}>
@@ -311,6 +322,11 @@ export function ModelsDialog({ open, health, onClose, onDownload }) {
         <div>tencent/AuK-Flash (MIT): {models.flash_ready ? 'cached' : 'missing'}</div>
         <div>tencent/AuK Base (MIT): {models.base_ready ? 'cached' : 'not cached (optional)'}</div>
         <div>Qwen/Qwen2.5-Omni-3B: {models.qwen_ready ? 'cached' : 'missing'}</div>
+        {alignerList.map((a) => (
+          <div key={a.id}>
+            Aligner ({a.id}): {a.installed ? 'installed' : `not installed${a.extra ? ` (pip install "${a.extra}")` : ''}`}
+          </div>
+        ))}
       </div>
 
       <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 0 }}>

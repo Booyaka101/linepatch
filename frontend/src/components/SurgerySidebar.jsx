@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatTime } from './TranscriptView.jsx';
+import { formatOverlapSummary, getAlignerOptions, isNonContentTask } from '../alignerUtils.js';
 
 const TASKS = [
   { id: 'replace', label: 'Replace' },
@@ -39,6 +40,11 @@ export default function SurgerySidebar({
   onVocalModeChange,
   modelVariant,
   onModelVariantChange,
+  aligner,
+  onAlignerChange,
+  aligners,
+  overlapSec,
+  onOverlapSecChange,
   preserveDuration,
   onPreserveDurationChange,
   trimStartMs,
@@ -55,6 +61,8 @@ export default function SurgerySidebar({
   busy,
   activeEdit,
   onRunPatch,
+  onBatchSplit,
+  onOverlapChain,
   onSelectCandidate,
   onCommit,
   onDiscardDraft,
@@ -69,6 +77,9 @@ export default function SurgerySidebar({
 }) {
   const needsNewText = ['replace', 'insert_before', 'insert_after', 'lyric_edit'].includes(task);
   const needsAnchor = ['insert_before', 'insert_after', 'add_nonverbal'].includes(task);
+  const canChainLong = Boolean(preview?.context?.needs_phrase_split) && isNonContentTask(task);
+  const alignerOptions = getAlignerOptions(aligners);
+  const overlapSummary = formatOverlapSummary(activeEdit?.overlap_chain);
 
   return (
     <aside className="panel" aria-labelledby="surgery-heading">
@@ -245,6 +256,22 @@ export default function SurgerySidebar({
         </select>
       </div>
 
+      <div className="field-group">
+        <label htmlFor="sidebar-aligner-select" className="field-label">Aligner</label>
+        <select
+          id="sidebar-aligner-select"
+          className="select"
+          value={aligner}
+          onChange={(e) => onAlignerChange(e.target.value)}
+        >
+          {alignerOptions.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
       <label className="switch-row" htmlFor="vocal-mode-toggle">
         <span>Vocal Mode (isolate &amp; remix accompaniment)</span>
         <input
@@ -283,6 +310,45 @@ export default function SurgerySidebar({
       {previewError && (
         <div className="banner banner-warn" role="status" style={{ marginBottom: 10 }}>
           <span>{previewError}</span>
+        </div>
+      )}
+
+      {canChainLong && (
+        <div className="candidate-card" style={{ marginBottom: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <label htmlFor="sidebar-overlap-sec" className="field-label" style={{ margin: 0 }}>
+              Overlap (s)
+            </label>
+            <input
+              id="sidebar-overlap-sec"
+              type="number"
+              className="input mono"
+              min="0.25"
+              max="8"
+              step="0.25"
+              value={overlapSec}
+              onChange={(e) => onOverlapSecChange(e.target.value === '' ? '' : Number(e.target.value))}
+              style={{ width: 90, minBlockSize: 30, padding: '4px 8px' }}
+            />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={!hasProject || busy}
+              onClick={onBatchSplit}
+            >
+              Batch Split (&gt;24s)
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!hasProject || busy}
+              onClick={onOverlapChain}
+            >
+              Overlap-Chain (&gt;24s)
+            </button>
+          </div>
         </div>
       )}
 
@@ -326,6 +392,27 @@ export default function SurgerySidebar({
               <span className="status-pill mono" title="Vocal separation backend used for Vocal Mode remix">
                 stems: {activeEdit.separation_backend}
               </span>
+            </div>
+          )}
+
+          {overlapSummary && (
+            <div className="banner banner-info" role="status" style={{ marginBottom: 8, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+              <div className="mono" style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+                Overlap-Chain: {overlapSummary.numChunks} chunk{overlapSummary.numChunks === 1 ? '' : 's'}
+                {overlapSummary.overlapSec ? ` · ${overlapSummary.overlapSec}s overlap` : ''}
+                {' · '}
+                {overlapSummary.continuous ? 'All seams continuous' : 'Seam warning'}
+              </div>
+              {overlapSummary.seams.length > 0 && (
+                <div className="mono" style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                  {overlapSummary.seams
+                    .map(
+                      (s) =>
+                        `S${s.seam_index + 1}@${Number(s.seam_sec).toFixed(1)}s: Δ${Number(s.lufs_delta_db).toFixed(2)}dB, corr ${Number(s.phase_correlation).toFixed(2)}${s.continuity_ok ? '' : ' (check)'}`,
+                    )
+                    .join(' · ')}
+                </div>
+              )}
             </div>
           )}
 
@@ -470,6 +557,12 @@ export default function SurgerySidebar({
                     ? `"${item.before}" → "${item.after}"`
                     : item.instruction}
                 </div>
+                {item.overlap_chain?.active_take && (
+                  <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: 2 }}>
+                    chain: {item.overlap_chain.active_take.num_chunks} chunk(s) ·{' '}
+                    {item.overlap_chain.active_take.all_seams_continuous ? 'seams continuous' : 'seam warning'}
+                  </div>
+                )}
               </li>
             ))}
           </ol>
