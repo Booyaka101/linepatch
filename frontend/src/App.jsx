@@ -4,6 +4,59 @@ import WaveformCanvas from './components/WaveformCanvas.jsx';
 import TranscriptView, { formatTime } from './components/TranscriptView.jsx';
 import SurgerySidebar from './components/SurgerySidebar.jsx';
 import { ExportDialog, LoadMediaDialog, ModelsDialog } from './components/Modals.jsx';
+import {
+  BrandMark,
+  ChevronDownIcon,
+  CloseIcon,
+  DownloadIcon,
+  FolderIcon,
+  MoonIcon,
+  PauseIcon,
+  PlayIcon,
+  SunIcon,
+} from './components/Icons.jsx';
+
+function readThemeStorage() {
+  try {
+    return window.localStorage.getItem('booyaka:theme');
+  } catch {
+    return null;
+  }
+}
+
+function writeThemeStorage(theme) {
+  try {
+    window.localStorage.setItem('booyaka:theme', theme);
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function resolveInitialTheme() {
+  const docTheme = document.documentElement.dataset.theme;
+  if (docTheme === 'dark' || docTheme === 'light') return docTheme;
+  const saved = readThemeStorage();
+  if (saved === 'dark' || saved === 'light') return saved;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function broadcastThemeMessage(theme) {
+  const origin = window.location.origin;
+  document.querySelectorAll('iframe').forEach((frame) => {
+    try {
+      frame.contentWindow?.postMessage({ type: 'booyaka:theme', theme }, origin);
+    } catch {
+      // ignore unreachable frame
+    }
+  });
+  if (window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage({ type: 'booyaka:theme', theme }, origin);
+    } catch {
+      // ignore cross-origin parent
+    }
+  }
+}
 
 const NONVERBAL_SINGULAR = {
   breaths: 'breath',
@@ -114,6 +167,34 @@ export default function App() {
   const [loadOpen, setLoadOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [theme, setTheme] = useState(resolveInitialTheme);
+
+  // Sync theme to document root, localStorage, and same-origin iframes/parent
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    const onMessage = (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const next = ev.data?.type === 'booyaka:theme' ? ev.data.theme : null;
+      if (next === 'dark' || next === 'light') {
+        setTheme(next);
+        writeThemeStorage(next);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  const handleToggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    writeThemeStorage(next);
+    broadcastThemeMessage(next);
+  };
 
   const fetchHealth = useCallback(async () => {
     try {
@@ -998,8 +1079,31 @@ export default function App() {
     setViewStartSec(Math.max(0, Math.min(maxStart, center - nextViewDur / 2)));
   };
 
-  // Global DAW keyboard shortcuts (preserves natural Tab navigation & control Space activation)
+  // Global DAW + Booyaka workbench keyboard shortcuts
   keyHandlerRef.current = (e) => {
+    if (e.key === 'Escape') {
+      if (shortcutsOpen) {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        return;
+      }
+      if (modelsOpen) {
+        e.preventDefault();
+        setModelsOpen(false);
+        return;
+      }
+      return;
+    }
+
+    // Ctrl+Enter / Cmd+Enter triggers primary patch action even from text fields
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'Enter') {
+      if (!loadOpen && !exportOpen && !modelsOpen && project && !busy && !preview?.context?.needs_phrase_split) {
+        e.preventDefault();
+        handleRunPatch();
+      }
+      return;
+    }
+
     if (loadOpen || exportOpen || modelsOpen) return;
 
     const el = e.target;
@@ -1010,6 +1114,23 @@ export default function App() {
       tag === 'select' ||
       Boolean(el?.isContentEditable);
     if (isTextField) return;
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (e.key === '/') {
+        const searchEl = document.getElementById('transcript-search-input');
+        if (searchEl) {
+          e.preventDefault();
+          searchEl.focus();
+          searchEl.select?.();
+        }
+        return;
+      }
+    }
 
     const engine = engineRef.current;
 
@@ -1117,251 +1238,86 @@ export default function App() {
   const modelsReady = Boolean(health?.models?.ready_for_flash);
   const gpuReady = Boolean(health?.gpu?.cuda_available);
   const filenameStem = project ? project.media_info.filename.replace(/\.[^.]+$/, '') : '';
+  const selectedSpanDur =
+    selection && words.length
+      ? Math.max(0, (words[selection.end]?.end || 0) - (words[selection.start]?.start || 0))
+      : null;
+  const gpuStatusClass = !health ? 'telem-warn' : gpuReady && modelsReady ? 'telem-ok' : gpuReady ? 'telem-warn' : 'telem-err';
+  const gpuStatusLabel = !health
+    ? 'PROBING'
+    : gpuReady
+      ? `${health.gpu.free_vram_gb}G FREE`
+      : 'NO CUDA';
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand-group">
-          <div className="brand-mark" aria-hidden="true">LP</div>
-          <div>
-            <h1 className="brand-title">LinePatch</h1>
-            <p className="brand-subtitle">Local Spoken-Word &amp; Sung-Lyric Audio Surgery Workbench</p>
-          </div>
+    <div className="studio-shell">
+      <header className="topbar" data-hide-embed>
+        <div className="topbar-left">
+          <BrandMark />
+          <span className="brand-name">linepatch</span>
+          <span className="brand-sep" aria-hidden="true">/</span>
+          <span className="brand-sub">AUDIO SURGERY</span>
+          <span className="brand-ver">v1.2.0</span>
         </div>
 
-        <div className="topbar-actions">
-          <button type="button" className="status-pill" onClick={() => setModelsOpen(true)}>
-            <span className={`dot ${!health ? 'warn' : gpuReady && modelsReady ? 'ok' : gpuReady ? 'warn' : 'err'}`} />
-            <span>
-              {!health
-                ? 'Checking GPU & models...'
-                : `${gpuReady ? `${health.gpu.device_name} · ${health.gpu.free_vram_gb} GiB free` : 'CUDA missing'} · ${modelsReady ? 'AuK-Flash Ready' : 'Models Not Cached'}`}
+        <nav className="topbar-tabs" role="tablist" aria-label="Waveform display mode">
+          {[
+            { id: 'wave', label: 'Wave' },
+            { id: 'mix', label: 'Mix' },
+            { id: 'spec', label: 'Spec' },
+          ].map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              role="tab"
+              aria-selected={waveViewMode === m.id}
+              className={`mode-tab ${waveViewMode === m.id ? 'active' : ''}`}
+              onClick={() => setWaveViewMode(m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="telemetry-btn"
+            onClick={() => setModelsOpen(true)}
+            title="Open environment and model status drawer"
+          >
+            <span className={`telem-seg ${gpuStatusClass}`}>
+              <span className="telem-dot" />
+              {gpuStatusLabel}
+            </span>
+            <span className="telem-seg">
+              {modelsReady ? 'AUK READY' : 'MODELS'}
             </span>
           </button>
 
-          <button type="button" className="btn btn-primary" onClick={() => setLoadOpen(true)} disabled={busy}>
-            Load Media
-          </button>
           <button
             type="button"
-            className="btn"
-            onClick={handleSaveSession}
-            disabled={!project || busy}
-            title="Save project session, transcript, and edit history as .linepatch.zip"
+            className="icon-btn"
+            onClick={() => setShortcutsOpen((v) => !v)}
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
           >
-            Save Session
+            ?
           </button>
+
           <button
             type="button"
-            className="btn btn-patch"
-            onClick={() => setExportOpen(true)}
-            disabled={!project || busy}
+            className="icon-btn"
+            onClick={handleToggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={theme === 'dark' ? 'Switch to Pure Paper (light)' : 'Switch to Crisp Obsidian (dark)'}
           >
-            Export
+            {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
           </button>
         </div>
       </header>
 
-      <div className="banner-stack">
-        {shoutingBanner && (
-          <div className="banner banner-warn" role="alert">
-            <span>{shoutingBanner}</span>
-          </div>
-        )}
-        {errorMsg && (
-          <div className="banner banner-error" role="alert">
-            <span>{errorMsg}</span>
-            <button type="button" className="btn" onClick={() => setErrorMsg(null)}>Dismiss</button>
-          </div>
-        )}
-        {statusMsg && !errorMsg && (
-          <div className="banner banner-info" role="status" aria-live="polite">
-            <span>{statusMsg}</span>
-            <button type="button" className="btn" onClick={() => setStatusMsg(null)}>Hide</button>
-          </div>
-        )}
-      </div>
-
-      <main className="workspace-grid">
-        <div className="main-column">
-          <section className="panel" aria-labelledby="waveform-heading">
-            <div className="panel-header">
-              <div>
-                <h2 id="waveform-heading" className="panel-title">
-                  {project ? `${project.media_info.filename} · ${project.media_info.sample_rate} Hz · ${project.media_info.channels}ch` : 'Waveform Monitor'}
-                </h2>
-              </div>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                <div className="ab-group" role="group" aria-label="Waveform display mode">
-                  {[
-                    { id: 'wave', label: 'Wave' },
-                    { id: 'mix', label: 'Mix' },
-                    { id: 'spec', label: 'Spec' },
-                  ].map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      className={`ab-btn ${waveViewMode === m.id ? 'active-mode' : ''}`}
-                      aria-pressed={waveViewMode === m.id}
-                      onClick={() => setWaveViewMode(m.id)}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={handleZoomSpan}
-                  disabled={!project || (!editWindow && !preview?.context && !selection)}
-                  title="Snap zoom to active splice or context span"
-                >
-                  Zoom Span
-                </button>
-                {zoom > 1 && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setZoom(1);
-                      setViewStartSec(0);
-                    }}
-                  >
-                    1x
-                  </button>
-                )}
-                <button type="button" className="btn" onClick={() => handleZoomStep(-1)} disabled={zoom <= 1}>
-                  Zoom -
-                </button>
-                <span className="mono" style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  {zoom}x
-                </span>
-                <button type="button" className="btn" onClick={() => handleZoomStep(1)} disabled={!project || zoom >= 64}>
-                  Zoom +
-                </button>
-              </div>
-            </div>
-
-            <WaveformCanvas
-              originalPeaks={project?.original_peaks}
-              patchedPeaks={patchedPeaks}
-              activeTrack={playState.activeTrack}
-              currentTime={currentTime}
-              contextWindow={preview?.context}
-              editWindow={editWindow}
-              pauses={pauses}
-              zoom={zoom}
-              viewStartSec={viewStartSec}
-              trimStartMs={trimStartMs}
-              trimEndMs={trimEndMs}
-              waveViewMode={waveViewMode}
-              spectrogram={spectrogram}
-              spectrogramLoading={spectrogramLoading}
-              onSeek={(sec) => engineRef.current.seek(sec)}
-              onZoomChange={setZoom}
-              onViewStartChange={setViewStartSec}
-              onTrimEdges={(which, deltaMs) => {
-                const nextStart = which === 'start' ? Math.max(-80, Math.min(80, trimStartMs + deltaMs)) : trimStartMs;
-                const nextEnd = which === 'end' ? Math.max(-80, Math.min(80, trimEndMs + deltaMs)) : trimEndMs;
-                setTrimStartMs(nextStart);
-                setTrimEndMs(nextEnd);
-                handleResplice(nextStart, nextEnd);
-              }}
-            />
-
-            <div className="transport-bar">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!project}
-                  onClick={() => (playState.isPlaying ? engineRef.current.pause() : engineRef.current.play())}
-                >
-                  {playState.isPlaying ? 'Pause' : 'Play'}
-                </button>
-                <span className="mono" style={{ fontSize: '0.86rem' }}>
-                  {formatTime(currentTime)} / {formatTime(project?.media_info?.duration_sec || 0)}
-                </span>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                  <input
-                    type="checkbox"
-                    checked={loopSlice}
-                    disabled={!activeLoopBounds}
-                    onChange={(e) => setLoopSlice(e.target.checked)}
-                  />
-                  Loop Slice
-                </label>
-                <select
-                  aria-label="Loop window mode"
-                  className="select loop-select"
-                  value={loopMode}
-                  disabled={!project}
-                  onChange={(e) => setLoopMode(e.target.value)}
-                >
-                  <option value="splice">Splice (±1.5s)</option>
-                  <option value="slice">Context Slice</option>
-                </select>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                  <input
-                    type="checkbox"
-                    checked={spacebarABMode}
-                    onChange={(e) => setSpacebarABMode(e.target.checked)}
-                  />
-                  Spacebar A/B Flip
-                </label>
-
-                <div className="ab-group" role="group" aria-label="A B Audition Switch">
-                  <button
-                    type="button"
-                    className={`ab-btn ${playState.activeTrack === 'A' ? 'active-a' : ''}`}
-                    disabled={!project}
-                    onClick={() => engineRef.current.setActiveTrack('A')}
-                  >
-                    A · Original
-                  </button>
-                  <button
-                    type="button"
-                    className={`ab-btn ${playState.activeTrack === 'B' ? 'active-b' : ''}`}
-                    disabled={!project}
-                    onClick={() => engineRef.current.setActiveTrack('B')}
-                  >
-                    B · Patched
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="kbd-bar" aria-label="Keyboard shortcuts">
-              <span><kbd>Space</kbd> / <kbd>B</kbd> A/B Flip</span>
-              <span><kbd>K</kbd> Play/Pause</span>
-              <span><kbd>L</kbd> Loop</span>
-              <span><kbd>1</kbd>/<kbd>2</kbd> Take</span>
-              <span><kbd>[</kbd>/<kbd>]</kbd> Trim Start (<kbd>Shift</kbd> End)</span>
-              <span><kbd>Ctrl+Z</kbd> Undo / <kbd>Ctrl+Shift+Z</kbd> Redo</span>
-            </div>
-          </section>
-
-          <TranscriptView
-            words={words}
-            pauses={pauses}
-            selection={selection}
-            contextWindow={preview?.context}
-            currentTime={currentTime}
-            activeEdit={activeEdit}
-            task={task}
-            busy={busy}
-            onSelectWord={handleSelectWord}
-            onApplySplit={(s, e) => setSelection({ start: s, end: e })}
-            onBatchSplit={handleBatchSplit}
-            onOverlapChain={handleOverlapChain}
-            overlapSec={overlapSec}
-            onOverlapSecChange={setOverlapSec}
-          />
-        </div>
-
+      <div className="studio-body">
         <SurgerySidebar
           hasProject={Boolean(project)}
           task={task}
@@ -1419,7 +1375,391 @@ export default function App() {
           history={project?.history || []}
           onExportReport={handleExportReport}
         />
-      </main>
+
+        <main className="studio-stage" aria-label="Studio stage">
+          <div className="metric-bar">
+            <div className="metric-ledger">
+              <span className="metric-seg">
+                <span className="metric-k">Media</span>
+                <span className="metric-v" title={project?.media_info?.filename || ''}>
+                  {project ? project.media_info.filename : 'none'}
+                </span>
+              </span>
+              <span className="metric-seg">
+                <span className="metric-k">Format</span>
+                <span className="metric-v">
+                  {project ? `${project.media_info.sample_rate}Hz ${project.media_info.channels}ch` : '--'}
+                </span>
+              </span>
+              <span className="metric-seg">
+                <span className="metric-k">Dur</span>
+                <span className="metric-v">{project ? formatTime(totalDuration) : '--'}</span>
+              </span>
+              <span className="metric-seg">
+                <span className="metric-k">Words</span>
+                <span className="metric-v">{project ? words.length : 0}</span>
+              </span>
+              <span className="metric-seg">
+                <span className="metric-k">Patches</span>
+                <span className={`metric-v ${(project?.undo_depth || 0) > 0 ? 'metric-ok' : ''}`}>
+                  {project?.undo_depth || 0}
+                </span>
+              </span>
+              {selectedSpanDur !== null && (
+                <span className="metric-seg">
+                  <span className="metric-k">Span</span>
+                  <span className={`metric-v ${selectedSpanDur > 24 ? 'metric-err' : ''}`}>
+                    {selectedSpanDur.toFixed(2)}s
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="metric-actions">
+              <button
+                type="button"
+                className={`bar-btn ${!project ? 'bar-btn-primary' : ''}`}
+                onClick={() => setLoadOpen(true)}
+                disabled={busy}
+              >
+                <FolderIcon />
+                Load Media
+              </button>
+              <button
+                type="button"
+                className="bar-btn"
+                onClick={handleSaveSession}
+                disabled={!project || busy}
+                title="Save project session, transcript, and edit history as .linepatch.zip"
+              >
+                Save Session
+              </button>
+              <button
+                type="button"
+                className={`bar-btn ${project ? 'bar-btn-forest' : ''}`}
+                onClick={() => setExportOpen(true)}
+                disabled={!project || busy}
+              >
+                <DownloadIcon />
+                Export
+              </button>
+            </div>
+          </div>
+
+          {(shoutingBanner || errorMsg || statusMsg) && (
+            <div className="banner-stack">
+              {shoutingBanner && (
+                <div className="inline-alert alert-warn" role="alert">
+                  <span>{shoutingBanner}</span>
+                </div>
+              )}
+              {errorMsg && (
+                <div className="inline-alert" role="alert">
+                  <span>{errorMsg}</span>
+                  <button type="button" className="bar-btn bar-btn-compact" onClick={() => setErrorMsg(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {statusMsg && !errorMsg && (
+                <div className="inline-alert alert-info" role="status" aria-live="polite">
+                  <span>{statusMsg}</span>
+                  <button type="button" className="bar-btn bar-btn-compact" onClick={() => setStatusMsg(null)}>
+                    Hide
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!project ? (
+            <section className="stage-idle stage-dots" aria-label="Getting started">
+              <div className="idle-wrap">
+                <div className="idle-hero">
+                  <div className="idle-eyebrow">Local Audio Surgery Instrument</div>
+                  <h1>Patch a word or sung lyric without losing the room.</h1>
+                  <p>
+                    Align every word locally, isolate a silence-snapped window up to 24 seconds, generate two AuK candidate takes, verify round-trip transcription, and crossfade only the edited span back into the untouched stereo or video file.
+                  </p>
+                  <div className="idle-actions">
+                    <button
+                      type="button"
+                      className="bar-btn bar-btn-primary"
+                      style={{ height: 34, padding: '0 14px' }}
+                      onClick={() => setLoadOpen(true)}
+                      disabled={busy}
+                    >
+                      <FolderIcon />
+                      Load Media or Session
+                    </button>
+                    <button
+                      type="button"
+                      className="bar-btn"
+                      style={{ height: 34, padding: '0 14px' }}
+                      onClick={() => setModelsOpen(true)}
+                    >
+                      Check GPU &amp; Models
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pipe-strip" aria-label="Pipeline stages">
+                  <div className="pipe-node">
+                    <span className="pipe-num">01</span>
+                    <span className="pipe-name">Align</span>
+                    <span className="pipe-desc">faster-whisper</span>
+                  </div>
+                  <div className="pipe-node">
+                    <span className="pipe-num">02</span>
+                    <span className="pipe-name">Isolate</span>
+                    <span className="pipe-desc">&lt;=24s silence snap</span>
+                  </div>
+                  <div className="pipe-node">
+                    <span className="pipe-num">03</span>
+                    <span className="pipe-name">AuK Surgery</span>
+                    <span className="pipe-desc">2 ranked takes</span>
+                  </div>
+                  <div className="pipe-node">
+                    <span className="pipe-num">04</span>
+                    <span className="pipe-name">Splice</span>
+                    <span className="pipe-desc">LUFS + crossfade</span>
+                  </div>
+                </div>
+
+                <div className="spec-table" aria-label="Workbench specifications">
+                  <div className="spec-cell">
+                    <span className="spec-k">Loopback Only</span>
+                    <span className="spec-v">127.0.0.1 · zero upload</span>
+                  </div>
+                  <div className="spec-cell">
+                    <span className="spec-k">Bit-Exact Stereo</span>
+                    <span className="spec-v">35 ms raised-cosine splice</span>
+                  </div>
+                  <div className="spec-cell">
+                    <span className="spec-k">Zero CDN</span>
+                    <span className="spec-v">Christo Bosch / Booyaka101</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          ) : (
+            <div className="stage-active">
+              <div className="waveform-panel">
+                <WaveformCanvas
+                  originalPeaks={project?.original_peaks}
+                  patchedPeaks={patchedPeaks}
+                  activeTrack={playState.activeTrack}
+                  currentTime={currentTime}
+                  contextWindow={preview?.context}
+                  editWindow={editWindow}
+                  pauses={pauses}
+                  zoom={zoom}
+                  viewStartSec={viewStartSec}
+                  trimStartMs={trimStartMs}
+                  trimEndMs={trimEndMs}
+                  waveViewMode={waveViewMode}
+                  spectrogram={spectrogram}
+                  spectrogramLoading={spectrogramLoading}
+                  onSeek={(sec) => engineRef.current.seek(sec)}
+                  onZoomChange={setZoom}
+                  onViewStartChange={setViewStartSec}
+                  onTrimEdges={(which, deltaMs) => {
+                    const nextStart = which === 'start' ? Math.max(-80, Math.min(80, trimStartMs + deltaMs)) : trimStartMs;
+                    const nextEnd = which === 'end' ? Math.max(-80, Math.min(80, trimEndMs + deltaMs)) : trimEndMs;
+                    setTrimStartMs(nextStart);
+                    setTrimEndMs(nextEnd);
+                    handleResplice(nextStart, nextEnd);
+                  }}
+                />
+              </div>
+
+              <div className="result-bar">
+                <div className="result-left">
+                  <button
+                    type="button"
+                    className="bar-btn bar-btn-primary"
+                    disabled={!project}
+                    onClick={() => (playState.isPlaying ? engineRef.current.pause() : engineRef.current.play())}
+                  >
+                    {playState.isPlaying ? <PauseIcon /> : <PlayIcon />}
+                    {playState.isPlaying ? 'Pause' : 'Play'}
+                  </button>
+                  <span className="time-readout">
+                    {formatTime(currentTime)} <span className="time-readout-dim">/ {formatTime(totalDuration)}</span>
+                  </span>
+
+                  <label
+                    className={`toggle-chip ${!activeLoopBounds ? 'is-disabled' : ''}`}
+                    htmlFor="loop-slice-toggle"
+                  >
+                    <span className="sw-control sw-compact">
+                      <input
+                        id="loop-slice-toggle"
+                        type="checkbox"
+                        className="sw-input"
+                        checked={loopSlice}
+                        disabled={!activeLoopBounds}
+                        onChange={(e) => setLoopSlice(e.target.checked)}
+                      />
+                      <span className="sw-track" aria-hidden="true"><span className="sw-thumb" /></span>
+                    </span>
+                    <span>Loop</span>
+                  </label>
+
+                  <div className="select-wrap">
+                    <select
+                      aria-label="Loop window mode"
+                      className="custom-select custom-select-compact"
+                      value={loopMode}
+                      disabled={!project}
+                      onChange={(e) => setLoopMode(e.target.value)}
+                    >
+                      <option value="splice">Splice (+/-1.5s)</option>
+                      <option value="slice">Context Slice</option>
+                    </select>
+                    <ChevronDownIcon />
+                  </div>
+                </div>
+
+                <div className="result-right">
+                  <div className="zoom-group">
+                    <button
+                      type="button"
+                      className="bar-btn bar-btn-compact"
+                      onClick={handleZoomSpan}
+                      disabled={!project || (!editWindow && !preview?.context && !selection)}
+                      title="Snap zoom to active splice or context span"
+                    >
+                      Zoom Span
+                    </button>
+                    {zoom > 1 && (
+                      <button
+                        type="button"
+                        className="bar-btn bar-btn-compact"
+                        onClick={() => {
+                          setZoom(1);
+                          setViewStartSec(0);
+                        }}
+                      >
+                        1x
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="bar-btn bar-btn-compact"
+                      onClick={() => handleZoomStep(-1)}
+                      disabled={zoom <= 1}
+                      aria-label="Zoom out"
+                    >
+                      -
+                    </button>
+                    <span className="zoom-val">{zoom}x</span>
+                    <button
+                      type="button"
+                      className="bar-btn bar-btn-compact"
+                      onClick={() => handleZoomStep(1)}
+                      disabled={!project || zoom >= 64}
+                      aria-label="Zoom in"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <label className="toggle-chip" htmlFor="spacebar-ab-toggle">
+                    <span className="sw-control sw-compact">
+                      <input
+                        id="spacebar-ab-toggle"
+                        type="checkbox"
+                        className="sw-input"
+                        checked={spacebarABMode}
+                        onChange={(e) => setSpacebarABMode(e.target.checked)}
+                      />
+                      <span className="sw-track" aria-hidden="true"><span className="sw-thumb" /></span>
+                    </span>
+                    <span>Space A/B</span>
+                  </label>
+
+                  <div className="seg-bar seg-bar-compact" role="group" aria-label="A B Audition Switch">
+                    <button
+                      type="button"
+                      className={`seg-opt ${playState.activeTrack === 'A' ? 'active-a' : ''}`}
+                      disabled={!project}
+                      onClick={() => engineRef.current.setActiveTrack('A')}
+                    >
+                      A · Orig
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-opt ${playState.activeTrack === 'B' ? 'active-b' : ''}`}
+                      disabled={!project}
+                      onClick={() => engineRef.current.setActiveTrack('B')}
+                    >
+                      B · Patched
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <TranscriptView
+                words={words}
+                selection={selection}
+                contextWindow={preview?.context}
+                currentTime={currentTime}
+                activeEdit={activeEdit}
+                task={task}
+                busy={busy}
+                onSelectWord={handleSelectWord}
+                onApplySplit={(s, e) => setSelection({ start: s, end: e })}
+                onBatchSplit={handleBatchSplit}
+                onOverlapChain={handleOverlapChain}
+                overlapSec={overlapSec}
+                onOverlapSecChange={setOverlapSec}
+              />
+
+              <div className="stage-footer">
+                <div className="kbd-bar" aria-label="Keyboard shortcuts">
+                  <span><kbd>Space</kbd>/<kbd>B</kbd> A/B</span>
+                  <span><kbd>K</kbd> Play</span>
+                  <span><kbd>L</kbd> Loop</span>
+                  <span><kbd>1</kbd>/<kbd>2</kbd> Take</span>
+                  <span><kbd>[</kbd>/<kbd>]</kbd> Trim (<kbd>Shift</kbd> End)</span>
+                  <span><kbd>/</kbd> Search</span>
+                  <span><kbd>Ctrl+Z</kbd> Undo</span>
+                </div>
+                <span className="mono">Booyaka101 · 127.0.0.1</span>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {shortcutsOpen && (
+        <div className="shortcuts-popover" role="dialog" aria-label="Keyboard shortcuts">
+          <h2>
+            <span>Shortcuts</span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 22, height: 22 }}
+              onClick={() => setShortcutsOpen(false)}
+              aria-label="Close shortcuts"
+            >
+              <CloseIcon />
+            </button>
+          </h2>
+          <div className="shortcut-row"><span>Run AuK patch</span><kbd>Ctrl+Enter</kbd></div>
+          <div className="shortcut-row"><span>Search transcript</span><kbd>/</kbd></div>
+          <div className="shortcut-row"><span>Toggle shortcuts</span><kbd>?</kbd></div>
+          <div className="shortcut-row"><span>Close drawers</span><kbd>Esc</kbd></div>
+          <div className="shortcut-row"><span>Live A/B flip</span><kbd>Space / B</kbd></div>
+          <div className="shortcut-row"><span>Play / Pause</span><kbd>K</kbd></div>
+          <div className="shortcut-row"><span>Toggle splice loop</span><kbd>L</kbd></div>
+          <div className="shortcut-row"><span>Switch candidate take</span><kbd>1 / 2</kbd></div>
+          <div className="shortcut-row"><span>Nudge start trim</span><kbd>[ / ]</kbd></div>
+          <div className="shortcut-row"><span>Nudge end trim</span><kbd>Shift+[ / ]</kbd></div>
+          <div className="shortcut-row"><span>Undo / Redo</span><kbd>Ctrl+Z / Ctrl+Shift+Z</kbd></div>
+        </div>
+      )}
 
       <LoadMediaDialog
         open={loadOpen}

@@ -3,16 +3,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 const RULER_CSS_HEIGHT = 22;
 const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
-// Deep midnight -> studio cyan -> magma violet/rose -> warm amber -> bright gold
+// Obsidian silence -> deep steel -> studio teal -> signal terracotta -> warm amber -> ivory
 const SPEC_STOPS = [
-  [0.0, 7, 10, 18],
-  [0.14, 10, 42, 74],
-  [0.28, 8, 145, 178],
-  [0.45, 109, 40, 217],
-  [0.64, 219, 39, 119],
-  [0.8, 234, 88, 12],
-  [0.92, 251, 191, 36],
-  [1.0, 255, 251, 235],
+  [0.0, 12, 12, 13],
+  [0.14, 12, 46, 74],
+  [0.28, 14, 116, 144],
+  [0.48, 159, 50, 22],
+  [0.66, 217, 78, 42],
+  [0.82, 234, 138, 28],
+  [0.93, 251, 191, 36],
+  [1.0, 254, 243, 199],
 ];
 
 const SPEC_LUT = (() => {
@@ -166,13 +166,20 @@ export default function WaveformCanvas({
     return () => window.removeEventListener('resize', updateSize);
   }, []);
 
-  // Re-render canvas whenever system light/dark color scheme switches.
+  // Re-render canvas whenever system light/dark color scheme or data-theme attribute switches.
   useEffect(() => {
+    const onThemeChange = () => setThemeTick((t) => t + 1);
     const mql = window.matchMedia?.('(prefers-color-scheme: dark)');
-    if (!mql) return undefined;
-    const onChange = () => setThemeTick((t) => t + 1);
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
+    mql?.addEventListener('change', onThemeChange);
+    let mo = null;
+    if (typeof MutationObserver !== 'undefined') {
+      mo = new MutationObserver(onThemeChange);
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+    return () => {
+      mql?.removeEventListener('change', onThemeChange);
+      mo?.disconnect();
+    };
   }, []);
 
   // Native non-passive wheel listener for smooth pointer-centered zoom & Shift+wheel horizontal pan.
@@ -221,28 +228,34 @@ export default function WaveformCanvas({
     const cs = getComputedStyle(canvas);
     const tok = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
     const colors = {
-      bg: tok('--canvas-bg', '#070a10'),
-      rulerBg: tok('--canvas-ruler-bg', 'rgba(15, 23, 42, 0.65)'),
-      rulerLine: tok('--canvas-ruler-line', 'rgba(148, 163, 184, 0.22)'),
-      rulerText: tok('--canvas-ruler-text', '#94a3b8'),
-      grid: tok('--canvas-grid', 'rgba(148, 163, 184, 0.2)'),
-      waveA: tok('--canvas-wave-a', '#38bdf8'),
-      waveB: tok('--canvas-wave-b', '#22c55e'),
-      playhead: tok('--canvas-playhead', '#f8fafc'),
-      emptyText: tok('--canvas-empty-text', '#8394ad'),
-      handle: tok('--canvas-handle', '#4ade80'),
+      bg: tok('--canvas-bg', '#0c0c0d'),
+      rulerBg: tok('--canvas-ruler-bg', '#131315'),
+      rulerLine: tok('--canvas-ruler-line', 'rgba(255, 255, 255, 0.10)'),
+      rulerText: tok('--canvas-ruler-text', '#a1a1aa'),
+      grid: tok('--canvas-grid', 'rgba(255, 255, 255, 0.09)'),
+      waveA: tok('--canvas-wave-a', '#60a5fa'),
+      waveB: tok('--canvas-wave-b', '#34d399'),
+      playhead: tok('--canvas-playhead', '#f06a43'),
+      emptyText: tok('--canvas-empty-text', '#7c7c86'),
+      handle: tok('--canvas-handle', '#34d399'),
       handlePreview: tok('--canvas-handle-preview', '#fbbf24'),
-      pause: tok('--canvas-pause', 'rgba(148, 163, 184, 0.35)'),
-      badgeBg: tok('--canvas-badge-bg', '#0f172a'),
-      badgeFg: tok('--canvas-badge-fg', '#f8fafc'),
-      specBg: tok('--canvas-spec-bg', '#070a10'),
-      specGrid: tok('--canvas-spec-grid', 'rgba(226, 232, 240, 0.18)'),
-      specAir: tok('--canvas-spec-air', 'rgba(125, 211, 252, 0.34)'),
-      specWaveA: tok('--canvas-spec-wave-a', '#38bdf8'),
-      specWaveB: tok('--canvas-spec-wave-b', '#4ade80'),
-      specPlayhead: tok('--canvas-spec-playhead', '#f8fafc'),
-      specLabelBg: tok('--canvas-spec-label-bg', 'rgba(7, 10, 16, 0.74)'),
-      specLabelFg: tok('--canvas-spec-label-fg', '#e2e8f0'),
+      pause: tok('--canvas-pause', 'rgba(161, 161, 170, 0.35)'),
+      badgeBg: tok('--canvas-badge-bg', '#1a1a1d'),
+      badgeFg: tok('--canvas-badge-fg', '#f4f4f6'),
+      contextFill: tok('--canvas-context-fill', 'rgba(96, 165, 250, 0.10)'),
+      spanFill: tok('--canvas-span-fill', 'rgba(251, 191, 36, 0.18)'),
+      editFill: tok('--canvas-edit-fill', 'rgba(52, 211, 153, 0.14)'),
+      dragFill: tok('--canvas-drag-fill', 'rgba(251, 191, 36, 0.14)'),
+      specBg: tok('--canvas-spec-bg', '#0c0c0d'),
+      specGrid: tok('--canvas-spec-grid', 'rgba(244, 244, 246, 0.16)'),
+      specAir: tok('--canvas-spec-air', 'rgba(240, 106, 67, 0.52)'),
+      specAirText: tok('--canvas-spec-air-text', '#ffb39b'),
+      specWaveA: tok('--canvas-spec-wave-a', '#60a5fa'),
+      specWaveB: tok('--canvas-spec-wave-b', '#34d399'),
+      specPlayhead: tok('--canvas-spec-playhead', '#f4f4f6'),
+      specPlayheadShadow: tok('--canvas-spec-playhead-shadow', 'rgba(12, 12, 13, 0.75)'),
+      specLabelBg: tok('--canvas-spec-label-bg', 'rgba(12, 12, 13, 0.80)'),
+      specLabelFg: tok('--canvas-spec-label-fg', '#f4f4f6'),
     };
 
     const ctx = canvas.getContext('2d');
@@ -362,12 +375,12 @@ export default function WaveformCanvas({
     if (contextWindow) {
       const cx1 = toX(contextWindow.slice_start);
       const cx2 = toX(contextWindow.slice_end);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+      ctx.fillStyle = colors.contextFill;
       ctx.fillRect(cx1, waveTop, Math.max(2, cx2 - cx1), waveH);
 
       const sx1 = toX(contextWindow.span_start);
       const sx2 = toX(contextWindow.span_end);
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+      ctx.fillStyle = colors.spanFill;
       ctx.fillRect(sx1, waveTop, Math.max(2, sx2 - sx1), waveH);
     }
 
@@ -375,7 +388,7 @@ export default function WaveformCanvas({
     if (editWindow) {
       const ex1 = toX(editWindow.startSec);
       const ex2 = toX(editWindow.endSec);
-      ctx.fillStyle = 'rgba(34, 197, 94, 0.16)';
+      ctx.fillStyle = colors.editFill;
       ctx.fillRect(ex1, waveTop, Math.max(2, ex2 - ex1), waveH);
 
       const drawHandle = (xPos, color, alpha = 1) => {
@@ -394,7 +407,7 @@ export default function WaveformCanvas({
         const pxEdge = toX(dragPreview.previewSec);
         const spanA = dragPreview.which === 'start' ? pxEdge : ex1;
         const spanB = dragPreview.which === 'end' ? pxEdge : ex2;
-        ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+        ctx.fillStyle = colors.dragFill;
         ctx.fillRect(Math.min(spanA, spanB), waveTop, Math.max(2, Math.abs(spanB - spanA)), waveH);
 
         drawHandle(pxEdge, colors.handlePreview, 1);
@@ -487,7 +500,7 @@ export default function WaveformCanvas({
           : Math.max(waveTop + 20 * dpr, Math.min(waveTop + waveH - pillH - 4 * dpr, y - pillH / 2));
         ctx.fillStyle = colors.specLabelBg;
         ctx.fillRect(5 * dpr, pillY, pillW, pillH);
-        ctx.fillStyle = ref.isAir ? '#7dd3fc' : colors.specLabelFg;
+        ctx.fillStyle = ref.isAir ? colors.specAirText : colors.specLabelFg;
         ctx.fillText(ref.label, 5 * dpr + padX, pillY + pillH / 2);
       }
       ctx.restore();
@@ -504,7 +517,7 @@ export default function WaveformCanvas({
         ctx.lineTo(px, waveTop);
         ctx.stroke();
 
-        ctx.strokeStyle = 'rgba(7, 10, 16, 0.65)';
+        ctx.strokeStyle = colors.specPlayheadShadow;
         ctx.lineWidth = 3.5 * dpr;
         ctx.beginPath();
         ctx.moveTo(px, waveTop);
