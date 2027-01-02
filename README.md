@@ -12,11 +12,11 @@
       <img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34">
     </picture>
   </a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/linepatch/releases/tag/v1.2.0">
+  <a href="https://github.com/Booyaka101/linepatch/releases/tag/v1.3.0">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-      <img alt="Release v1.2.0" src=".github/assets/btn-2-dark.svg" height="34">
+      <img alt="Release v1.3.0" src=".github/assets/btn-2-dark.svg" height="34">
     </picture>
   </a>&nbsp;&nbsp;
   <a href="#pipeline">

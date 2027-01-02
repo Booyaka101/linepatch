@@ -1257,7 +1257,7 @@ export default function App() {
           <span className="brand-name">linepatch</span>
           <span className="brand-sep" aria-hidden="true">/</span>
           <span className="brand-sub">AUDIO SURGERY</span>
-          <span className="brand-ver">v1.2.0</span>
+          <span className="brand-ver">v1.3.0</span>
         </div>
 
         <div className="topbar-tabs" role="group" aria-label="Waveform display mode">
