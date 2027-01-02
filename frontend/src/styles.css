@@ -1846,11 +1846,16 @@ kbd {
   display: flex;
   flex-direction: column;
   transform: translateX(100%);
-  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.18s;
 }
 
 .slide-drawer.open {
   transform: translateX(0);
+  visibility: visible;
+  pointer-events: auto;
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s;
 }
 
 .drawer-head {
@@ -2181,5 +2186,18 @@ dialog::backdrop {
   .seg-opt.active-a,
   .seg-opt.active-b {
     outline: 2px solid Highlight;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slide-drawer,
+  .slide-drawer.open,
+  .sw-track,
+  .sw-thumb,
+  .cta-btn,
+  .mode-tab,
+  .bar-btn,
+  .waveform-scroll-thumb {
+    transition: none;
   }
 }

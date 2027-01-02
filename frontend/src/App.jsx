@@ -1260,7 +1260,7 @@ export default function App() {
           <span className="brand-ver">v1.2.0</span>
         </div>
 
-        <nav className="topbar-tabs" role="tablist" aria-label="Waveform display mode">
+        <div className="topbar-tabs" role="group" aria-label="Waveform display mode">
           {[
             { id: 'wave', label: 'Wave' },
             { id: 'mix', label: 'Mix' },
@@ -1269,15 +1269,14 @@ export default function App() {
             <button
               key={m.id}
               type="button"
-              role="tab"
-              aria-selected={waveViewMode === m.id}
+              aria-pressed={waveViewMode === m.id}
               className={`mode-tab ${waveViewMode === m.id ? 'active' : ''}`}
               onClick={() => setWaveViewMode(m.id)}
             >
               {m.label}
             </button>
           ))}
-        </nav>
+        </div>
 
         <div className="topbar-right">
           <button

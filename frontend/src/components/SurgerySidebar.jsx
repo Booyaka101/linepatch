@@ -547,7 +547,7 @@ export default function SurgerySidebar({
                         ASR heard: <strong style={{ color: 'var(--ink)' }}>&ldquo;{v.transcribed_target_text || v.transcribed_text}&rdquo;</strong>
                       </div>
                       <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)', marginBottom: 8 }}>
-                        target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}){gainText}{fitText} · d {m.duration_delta_samples} samp{m.hf_air_applied ? ' · +HF air' : ''}
+                        target WER {(v.target_wer * 100).toFixed(0)}% · LUFS {m.patch_lufs_after.toFixed(1)} (ref {m.ref_lufs.toFixed(1)}){gainText}{fitText} · delta {m.duration_delta_samples} samp{m.hf_air_applied ? ' · +HF air' : ''}
                       </div>
                       <button
                         type="button"
