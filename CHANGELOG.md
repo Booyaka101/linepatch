@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 - 2027-01-02
+
+- Changed: restyled the React workbench (`frontend/` -> `linepatch/static/`) with the Booyaka v3 design system (Pure Paper light / Crisp Obsidian dark, Signal Terracotta accent) using the Shell B split-pane layout (`46px` top instrument bar, `390px` numbered control rail, inline hairline metric ledger, micro-dot idle stage with pipeline strip, and slide-over environment/models drawer).
+- New: added tactile `.sw-control` switches, `.custom-select` dropdown wrappers with inline SVG icons (`frontend/src/components/Icons.jsx`), shared `booyaka:theme` persistence with same-origin iframe `postMessage` sync and `?embed=1` chrome hiding, CSS-variable-driven `WaveformCanvas` theming, and keyboard shortcuts (`Ctrl+Enter` run patch, `/` focus transcript search, `?` shortcuts popover, `Escape` close drawer/popover).
+- Fixed: hid the closed `.slide-drawer` from keyboard tab order and pointer hit-testing via `visibility: hidden` and `pointer-events: none`, added `@media (prefers-reduced-motion: reduce)`, switched the topbar waveform display mode buttons to `role="group"` / `aria-pressed`, restored readable `delta` labels on candidate duration metrics, and factored shared SVG props into an `Icon` wrapper.
+
 ## 1.2.0 - 2027-01-01
 
 - Fixed: `linepatch ui session.linepatch.zip` startup crash by extracting `validate_media_or_archive_path()` in `linepatch.media` and reusing it from both `cli._resolve_ui_initial_file` and `server.serve_workbench` while preserving `App.jsx` routing to `POST /api/project/open`.

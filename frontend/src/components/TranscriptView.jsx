@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isNonContentTask } from '../alignerUtils.js';
+import { SearchIcon } from './Icons.jsx';
 
 export function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '00:00.00';
@@ -10,7 +11,6 @@ export function formatTime(sec) {
 
 export default function TranscriptView({
   words,
-  pauses,
   selection,
   contextWindow,
   currentTime,
@@ -93,13 +93,15 @@ export default function TranscriptView({
 
   if (!words || words.length === 0) {
     return (
-      <section className="panel" aria-labelledby="transcript-heading">
-        <div className="panel-header">
-          <h2 id="transcript-heading" className="panel-title">Interactive Transcript</h2>
+      <section className="transcript-stage" aria-labelledby="transcript-heading">
+        <div className="transcript-head">
+          <h2 id="transcript-heading" className="sec-title">01 / TRANSCRIPT</h2>
         </div>
-        <p style={{ color: 'var(--text-muted)', margin: 0, fontSize: '0.9rem' }}>
-          Load an audio or video file to generate word-level timestamps (faster-whisper) and pause anchors.
-        </p>
+        <div className="transcript-box">
+          <p style={{ color: 'var(--ink-3)', margin: 0, fontSize: 12.5 }}>
+            No word timestamps aligned yet. Load an audio or video file to generate word-level timings and pause anchors.
+          </p>
+        </div>
       </section>
     );
   }
@@ -109,75 +111,80 @@ export default function TranscriptView({
   const diffEnd = activeEdit?.context?.selected_word_indices?.[activeEdit?.context?.selected_word_indices?.length - 1];
 
   return (
-    <section className="panel" aria-labelledby="transcript-heading">
-      <div className="panel-header">
-        <div>
-          <h2 id="transcript-heading" className="panel-title">Interactive Transcript</h2>
-          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-            Click a word to select and seek; Shift+click another word to span 1-10 words.
-          </span>
+    <section className="transcript-stage" aria-labelledby="transcript-heading">
+      <div className="transcript-head">
+        <div className="transcript-head-left">
+          <h2 id="transcript-heading" className="sec-title">01 / TRANSCRIPT</h2>
+          <span className="field-hint">Click a word to select and seek; Shift+click to span 1-10 words</span>
         </div>
         {selection && (
           <span className="status-pill mono">
-            {selectedCount} {selectedCount === 1 ? 'word' : 'words'} · [{formatTime(words[selection.start]?.start)} – {formatTime(words[selection.end]?.end)}]
+            {selectedCount} {selectedCount === 1 ? 'word' : 'words'} · [{formatTime(words[selection.start]?.start)} - {formatTime(words[selection.end]?.end)}]
           </span>
         )}
       </div>
 
       <div className="transcript-toolbar">
         <div className="transcript-search-group">
-          <input
-            id="transcript-search-input"
-            type="search"
-            className="input transcript-search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && matchingIndices.length > 0) {
-                e.preventDefault();
-                jumpMatch(e.shiftKey ? -1 : 1);
-              }
-            }}
-            placeholder="Search transcript..."
-            aria-label="Search transcript words"
-          />
+          <div className="search-wrap">
+            <span className="search-wrap-icon"><SearchIcon /></span>
+            <input
+              id="transcript-search-input"
+              type="search"
+              className="search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && matchingIndices.length > 0) {
+                  e.preventDefault();
+                  jumpMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              placeholder="Search transcript... (/)"
+              aria-label="Search transcript words"
+            />
+          </div>
           {normalizedQuery && (
             <>
-              <span className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+              <span className="field-hint">
                 {matchingIndices.length > 0
                   ? `${matchCursor + 1}/${matchingIndices.length}`
                   : '0 matches'}
               </span>
               {matchingIndices.length > 1 && (
                 <>
-                  <button type="button" className="btn" onClick={() => jumpMatch(-1)} aria-label="Previous search match">
+                  <button type="button" className="bar-btn bar-btn-compact" onClick={() => jumpMatch(-1)} aria-label="Previous search match">
                     Prev
                   </button>
-                  <button type="button" className="btn" onClick={() => jumpMatch(1)} aria-label="Next search match">
+                  <button type="button" className="bar-btn bar-btn-compact" onClick={() => jumpMatch(1)} aria-label="Next search match">
                     Next
                   </button>
                 </>
               )}
-              <button type="button" className="btn" onClick={() => setSearchQuery('')} aria-label="Clear search">
+              <button type="button" className="bar-btn bar-btn-compact" onClick={() => setSearchQuery('')} aria-label="Clear search">
                 Clear
               </button>
             </>
           )}
         </div>
 
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.8rem', color: 'var(--text-muted)', cursor: 'pointer' }}>
-          <input
-            id="follow-playhead-toggle"
-            type="checkbox"
-            checked={followPlayhead}
-            onChange={(e) => setFollowPlayhead(e.target.checked)}
-          />
-          Follow Playhead
+        <label className="toggle-chip" htmlFor="follow-playhead-toggle">
+          <span className="sw-control sw-compact">
+            <input
+              id="follow-playhead-toggle"
+              type="checkbox"
+              className="sw-input"
+              checked={followPlayhead}
+              onChange={(e) => setFollowPlayhead(e.target.checked)}
+            />
+            <span className="sw-track" aria-hidden="true"><span className="sw-thumb" /></span>
+          </span>
+          <span>Follow playhead</span>
         </label>
       </div>
 
       {selectedCount > 10 && (
-        <div className="banner banner-warn" role="status" style={{ marginBottom: 10 }}>
+        <div className="inline-alert alert-warn" role="status" style={{ marginBottom: 8 }}>
           <span>
             Selection has {selectedCount} words. AuK word surgery works cleanest on 1-10 words at a time.
           </span>
@@ -185,15 +192,17 @@ export default function TranscriptView({
       )}
 
       {contextWindow?.needs_phrase_split && contextWindow.split_suggestions?.length > 0 && (
-        <div className="banner banner-error" role="alert" style={{ marginBottom: 10, flexDirection: 'column', alignItems: 'flex-start' }}>
-          <strong>Selected span exceeds AuK&apos;s 24s context window ({contextWindow.span_duration.toFixed(1)}s). Pick a pause-bounded phrase split:</strong>
+        <div className="inline-alert" role="alert" style={{ marginBottom: 8, flexDirection: 'column', alignItems: 'flex-start', gap: 7 }}>
+          <strong style={{ fontSize: 12 }}>
+            Selected span exceeds AuK&apos;s 24s context window ({contextWindow.span_duration.toFixed(1)}s). Pick a pause-bounded phrase split:
+          </strong>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
             {isNonContentTask(task) && (
               <>
                 {onBatchSplit && (
                   <button
                     type="button"
-                    className="btn"
+                    className="bar-btn bar-btn-compact"
                     disabled={busy}
                     onClick={onBatchSplit}
                   >
@@ -204,24 +213,24 @@ export default function TranscriptView({
                   <>
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="bar-btn bar-btn-primary bar-btn-compact"
                       disabled={busy}
                       onClick={onOverlapChain}
                     >
                       Overlap-Chain (&gt;24s)
                     </button>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.78rem' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 }}>
                       <span>Overlap</span>
                       <input
                         aria-label="Overlap chain seconds"
                         type="number"
-                        className="input mono"
+                        className="text-input text-input-mono"
                         min="0.25"
                         max="8"
                         step="0.25"
                         value={overlapSec}
                         onChange={(e) => onOverlapSecChange?.(e.target.value === '' ? '' : Number(e.target.value))}
-                        style={{ width: 72, minBlockSize: 28, padding: '2px 6px' }}
+                        style={{ width: 64, minHeight: 24, padding: '2px 6px' }}
                       />
                       <span>s</span>
                     </label>
@@ -233,7 +242,7 @@ export default function TranscriptView({
               <button
                 key={`${chunk.start_word_idx}-${chunk.end_word_idx}`}
                 type="button"
-                className="btn"
+                className="bar-btn bar-btn-compact"
                 onClick={() => onApplySplit(chunk.start_word_idx, chunk.end_word_idx)}
               >
                 Split #{i + 1} ({chunk.duration_sec.toFixed(1)}s): &ldquo;{chunk.text.slice(0, 36)}&rdquo;
@@ -274,7 +283,7 @@ export default function TranscriptView({
             <React.Fragment key={w.index}>
               {gap >= 0.14 && (
                 <span className="pause-chip mono" title={`Pause ${Math.round(gap * 1000)} ms`}>
-                  · {Math.round(gap * 1000)}ms ·
+                  {Math.round(gap * 1000)}ms
                 </span>
               )}
               <button
